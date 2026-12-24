@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFile
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
 import { ensureRuntimePaths, resolveRuntimePaths } from './runtime-paths.mjs';
-import { runBrowserHost, readBrowserState, clearBrowserState, BROWSER_ERROR_CODES } from './browser-host.mjs';
+import { runBrowserHost, tryAttachBrowserHost, readBrowserState, clearBrowserState, BROWSER_ERROR_CODES } from './browser-host.mjs';
 import { findPageByRole, describePage, ensurePage } from './browser-pages.mjs';
 import { ensurePreparePage, readPageSignals, describePageState, PREPARE_HOME } from './browser-launcher.mjs';
 import { checkProxy, resolveProxyConfig, PROXY_ERROR_CODES } from './proxy-check.mjs';
@@ -22,8 +22,17 @@ import { createLibrary } from './collect/library.mjs';
 import { runCollect } from './collect/batch.mjs';
 import { buildReport } from './collect/report.mjs';
 import { createSettingsService } from './services/settings-service.mjs';
-import { resolveProxyMode, detectSystemProxy } from './services/system-proxy.mjs';
+import { resolveProxyMode, detectSystemProxy, probeDirectTiktokHttps, probeLocalProxyFallback } from './services/system-proxy.mjs';
 import { createModelGateway, resolveModelRoute } from './services/model-gateway.mjs';
+import { listStandaloneDshCatalog } from './services/standalone-dsh-models.mjs';
+import { PLATFORM_IDS, listPlatforms, normalizePlatformId, resolveReadyPlatform } from './platforms/registry.mjs';
+import {
+  SOCIALPETA_HOME,
+  DEFAULT_MAX_AD_DAYS,
+  DEFAULT_MAX_DURATION_SEC,
+  buildSocialPetaSearchUrl,
+  readSocialPetaSignals,
+} from './platforms/socialpeta.mjs';
 import { createTokenBudget } from './services/token-budget.mjs';
 import {
   computeDailyBudget,
@@ -85,6 +94,7 @@ export class BrowserController {
   #proxyCheckResult = null;
   #proxyPoolInstance = null;
   #activeProxyServer = null;
+  #systemFallbackProxy = null;
 
   constructor({ config = {}, env = process.env, paths = null, llm = null, attachments = null, agentDefaultModel = null, sessionId = null, revealHandler = null } = {}) {
     this.#env = env;
@@ -335,6 +345,13 @@ export class BrowserController {
     const llm = this.#llm;
     const defaultSelection = this.#agentDefaultSelection();
     if (!llm) {
+      const standalone = listStandaloneDshCatalog({ env: this.#env });
+      if (standalone.available) {
+        return {
+          ...standalone,
+          defaultSelection: defaultSelection || standalone.defaultSelection,
+        };
+      }
       return {
         providers: [],
         models: [],
@@ -414,6 +431,7 @@ export class BrowserController {
       this.#proxyCheckAt = 0;
       this.#proxyCheckResult = null;
       this.#proxyPoolInstance = null;
+      this.#systemFallbackProxy = null;
       return updated;
     } catch (error) {
       return { ok: false, code: error?.code || 'CONFIG_UPDATE_FAILED', message: error?.message || String(error) };
@@ -446,8 +464,14 @@ export class BrowserController {
 
   async #proxyOption() {
     const pool = this.#proxyPool();
-    // 「跟随系统代理」：不指定 --proxy-server，让 Edge 直接使用 Windows 系统代理。
-    if (resolveProxyMode(this.#config, this.#env) === 'system') return { ok: true, option: null, system: true };
+    // 「跟随系统代理」：默认不指定 --proxy-server（让 Edge 走 Windows 系统代理或 TUN）；
+    // 但当注册表系统代理未开且 TUN 未开、由本机代理端口（如 Clash Verge 127.0.0.1:7897）自动兜底时，显式传给 Edge。
+    if (resolveProxyMode(this.#config, this.#env) === 'system') {
+      if (this.#systemFallbackProxy) {
+        return { ok: true, option: { server: this.#systemFallbackProxy }, system: true, localFallback: true };
+      }
+      return { ok: true, option: null, system: true };
+    }
     if (pool.enabled) {
       const picked = pool.next();
       if (!picked.ok) {
@@ -498,13 +522,15 @@ export class BrowserController {
 
   async #checkProxy({ force = false } = {}) {
     const pool = this.#proxyPool();
-    // 「跟随系统代理」：读 Windows 系统代理设置，再用系统代理地址做连通性自检。
+    // 「跟随系统代理」：读 Windows 系统代理设置，再用系统代理地址 / TUN / 本机在线代理端口做连通性自检。
+    // 注意：仅缓存 ok: true 的结果，失败不缓存，确保用户刚开启代理软件点重试可立即生效。
     if (resolveProxyMode(this.#config, this.#env) === 'system') {
       const freshSystem = Date.now() - this.#proxyCheckAt < 60_000;
-      if (!force && freshSystem && this.#proxyCheckResult) return this.#proxyCheckResult;
+      if (!force && freshSystem && this.#proxyCheckResult?.ok) return this.#proxyCheckResult;
       const detected = await detectSystemProxy({ force });
       let result;
       if (!detected.supported) {
+        this.#systemFallbackProxy = null;
         result = {
           ok: false,
           code: PROXY_ERROR_CODES.NOT_CONFIGURED,
@@ -512,21 +538,61 @@ export class BrowserController {
           server: null,
         };
       } else if (!detected.enabled || !detected.server) {
-        result = detected.pacUrl
-          ? { ok: true, code: null, message: null, server: null, system: detected, note: '系统代理使用 PAC 脚本，交由浏览器处理。' }
-          : {
-            ok: false,
-            code: PROXY_ERROR_CODES.NOT_CONFIGURED,
-            message: '未检测到已启用的系统代理。请在 Windows 设置里打开代理，或改用「手动」模式填写代理地址。',
-            server: null,
-            system: detected,
-          };
+        if (detected.pacUrl) {
+          this.#systemFallbackProxy = null;
+          result = { ok: true, code: null, message: null, server: null, system: detected, note: '系统代理使用 PAC 脚本，交由浏览器处理。' };
+        } else {
+          // 1) 优先兼容 Clash Verge / Mihomo / Sing-box 等 TUN 透明代理模式；
+          // 2) 若 TUN 未开且注册表未开系统代理，再自动探测注册表记录的端口（如 127.0.0.1:7897）及常见本机代理端口并传给 Edge。
+          const direct = await probeDirectTiktokHttps({ force, timeoutMs: 20_000 });
+          if (direct.ok) {
+            this.#systemFallbackProxy = null;
+            result = {
+              ok: true,
+              code: null,
+              message: null,
+              server: 'TUN/透明代理',
+              target: direct.target,
+              latencyMs: direct.latencyMs,
+              httpStatus: direct.httpStatus,
+              system: { ...detected, tun: true },
+              note: `未开启注册表系统代理，已通过 TUN/透明代理直连 TikTok（${direct.latencyMs}ms）。`,
+            };
+          } else {
+            const localFallback = await probeLocalProxyFallback({ detected, check: checkProxy });
+            if (localFallback.ok) {
+              this.#systemFallbackProxy = localFallback.proxyUrl;
+              result = {
+                ok: true,
+                code: null,
+                message: null,
+                server: localFallback.server,
+                fallbackProxy: localFallback.proxyUrl,
+                target: localFallback.target,
+                latencyMs: localFallback.latencyMs,
+                httpStatus: localFallback.httpStatus,
+                system: { ...detected, localFallback: true, server: localFallback.server },
+                note: `注册表系统代理未开启，已自动接管本机代理端口 ${localFallback.server}（${localFallback.latencyMs}ms）。`,
+              };
+            } else {
+              this.#systemFallbackProxy = null;
+              result = {
+                ok: false,
+                code: PROXY_ERROR_CODES.NOT_CONFIGURED,
+                message: '未检测到已启用的系统代理，TUN/直连及本机常见代理端口（7897/7890/10809）均无法访问 TikTok。请确认代理软件（如 Clash Verge）已启动且节点可用。',
+                server: null,
+                system: detected,
+              };
+            }
+          }
+        }
       } else {
+        this.#systemFallbackProxy = null;
         const proxy = resolveProxyConfig({ proxy: { server: detected.server } }, {});
         result = { ...(await checkProxy({ proxy })), system: detected };
       }
-      this.#proxyCheckAt = Date.now();
-      this.#proxyCheckResult = result;
+      this.#proxyCheckAt = result.ok ? Date.now() : 0;
+      this.#proxyCheckResult = result.ok ? result : null;
       this.#activeProxyServer = result.ok && result.server ? result.server : this.#activeProxyServer;
       return result;
     }
@@ -545,26 +611,104 @@ export class BrowserController {
       return { ...result, server, pool: pool.status() };
     }
     const fresh = Date.now() - this.#proxyCheckAt < 60_000;
-    if (!force && fresh && this.#proxyCheckResult) return this.#proxyCheckResult;
+    if (!force && fresh && this.#proxyCheckResult?.ok) return this.#proxyCheckResult;
     const proxy = this.getProxyConfig();
     const result = await checkProxy({ proxy });
-    this.#proxyCheckAt = Date.now();
-    this.#proxyCheckResult = result;
+    this.#proxyCheckAt = result.ok ? Date.now() : 0;
+    this.#proxyCheckResult = result.ok ? result : null;
     this.#activeProxyServer = result.ok ? proxy.server : this.#activeProxyServer;
     return result;
   }
 
-  async #ensureHost({ signal } = {}) {
-    if (this.#host?.context) {
-      try {
-        this.#host.context.pages();
-        return { ok: true };
-      } catch {
-        this.#host = null;
+  #resolvePlatform(platform = null) {
+    return normalizePlatformId(platform || this.#config?.search?.platform || PLATFORM_IDS.TIKTOK);
+  }
+
+  async #resolveSearchPage(context, targetPlatform) {
+    if (targetPlatform === PLATFORM_IDS.SOCIALPETA) {
+      const existingSp = (context.pages?.() || []).find((p) => {
+        try {
+          return !p.isClosed?.() && /^https?:\/\/([^/]+\.)?socialpeta\.com\b/i.test(String(p.url?.() || ''));
+        } catch {
+          return false;
+        }
+      });
+      if (existingSp) {
+        await existingSp.bringToFront?.().catch?.(() => {});
+        return existingSp;
       }
     }
-    const proxy = await this.#proxyOption();
-    if (!proxy.ok) return { ok: false, failure: proxy.failure };
+    return ensurePage(context, 'search');
+  }
+
+  async #checkProxyForPlatform(platformId, options = {}) {
+    const canonical = this.#resolvePlatform(platformId);
+    const primary = await this.#checkProxy(options);
+    if (primary.ok || canonical === PLATFORM_IDS.TIKTOK) return primary;
+
+    // 广大大国际版 (socialpeta.com) 等 proxyPolicy = 'optional' 的平台：若未配置 TikTok 海外代理，探测直连可达性
+    if (canonical === PLATFORM_IDS.SOCIALPETA && typeof globalThis.fetch === 'function') {
+      try {
+        const startedAt = Date.now();
+        const res = await globalThis.fetch('https://socialpeta.com/en', {
+          method: 'HEAD',
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (res.status >= 200 && res.status < 500) {
+          return {
+            ok: true,
+            code: null,
+            message: null,
+            server: 'direct (socialpeta.com)',
+            direct: true,
+            latencyMs: Date.now() - startedAt,
+          };
+        }
+      } catch {
+        // 直连也不可达时回退返回原代理检查错误
+      }
+    }
+    return primary;
+  }
+
+  async #ensureHost({ signal, allowDirectFallback = false } = {}) {
+    if (this.#host?.context) {
+      let alive = false;
+      try {
+        this.#host.context.pages();
+        const browser = this.#host.browser || this.#host.context.browser?.();
+        alive = !browser || typeof browser.isConnected !== 'function' || browser.isConnected();
+        const pid = Number(this.#host.pid) || 0;
+        if (alive && pid > 0) {
+          try { process.kill(pid, 0); } catch { alive = false; }
+        }
+      } catch {
+        alive = false;
+      }
+      if (alive) return { ok: true };
+      await Promise.resolve(this.#host.close?.()).catch(() => {});
+      this.#host = null;
+    }
+    let proxy = await this.#proxyOption();
+    if (!proxy.ok) {
+      if (allowDirectFallback) {
+        proxy = { ok: true, option: null, directFallback: true };
+      } else {
+        return { ok: false, failure: proxy.failure };
+      }
+    }
+
+    signal?.throwIfAborted?.();
+    // 优先尝试接管已运行的专用 profile Edge（避免插件/宿主重载后二次启动同 profile 导致只弹 about:blank 并报 BROWSER_PROFILE_IN_USE）。
+    const attached = await tryAttachBrowserHost({
+      profile: this.#paths.browserProfileDir,
+      controlDir: this.#paths.browserControlDir,
+      proxy: proxy.option,
+    });
+    if (attached?.started) {
+      this.#host = attached;
+      return { ok: true };
+    }
 
     const port = await pickPort(configuredNumber(this.#config.port, PORT_RANGE[0]));
     if (!port) {
@@ -590,15 +734,52 @@ export class BrowserController {
   /** 读取当前系统代理设置（只读，供设置页「检测系统代理」使用）。 */
   async systemProxyInfo() {
     const detected = await detectSystemProxy({ force: true });
-    return { ok: true, mode: resolveProxyMode(this.#config, this.#env), ...detected };
+    const mode = resolveProxyMode(this.#config, this.#env);
+    if (detected.supported && !detected.enabled && !detected.pacUrl) {
+      const direct = await probeDirectTiktokHttps({ force: true, timeoutMs: 20_000 });
+      if (direct.ok) {
+        return {
+          ok: true,
+          mode,
+          ...detected,
+          enabled: true,
+          tun: true,
+          server: `TUN / 透明代理（TikTok 直连可达，${direct.latencyMs}ms）`,
+        };
+      }
+      const localFallback = await probeLocalProxyFallback({ detected, check: checkProxy });
+      if (localFallback.ok) {
+        return {
+          ok: true,
+          mode,
+          ...detected,
+          enabled: true,
+          localFallback: true,
+          server: `${localFallback.server}（本机代理端口自动识别，${localFallback.latencyMs}ms）`,
+        };
+      }
+    }
+    return { ok: true, mode, ...detected };
   }
 
-  async open({ keyword = '', reuse = true, signal } = {}) {
+  platforms() {
+    return {
+      ok: true,
+      activePlatform: this.#resolvePlatform(),
+      platforms: listPlatforms(),
+    };
+  }
+
+  async open({ keyword = '', reuse = true, platform = null, signal } = {}) {
+    const targetPlatform = this.#resolvePlatform(platform);
+    const platformCheck = resolveReadyPlatform(targetPlatform);
+    if (!platformCheck.ok) return { opened: false, ...platformCheck };
     const text = String(keyword || '').trim();
-    const proxy = await this.#checkProxy();
+    const proxy = await this.#checkProxyForPlatform(targetPlatform);
     if (!proxy.ok) {
       return {
         opened: false,
+        platform: targetPlatform,
         code: proxy.code,
         message: proxy.message,
         proxy: { ok: false, server: proxy.server, code: proxy.code },
@@ -613,10 +794,14 @@ export class BrowserController {
       await this.close();
     }
 
-    const host = await this.#ensureHost({ signal });
+    const host = await this.#ensureHost({
+      signal,
+      allowDirectFallback: targetPlatform !== PLATFORM_IDS.TIKTOK,
+    });
     if (!host.ok) {
       return {
         opened: false,
+        platform: targetPlatform,
         code: host.failure.code,
         message: host.failure.message,
         proxy: { ok: true, server: proxy.server },
@@ -628,6 +813,44 @@ export class BrowserController {
     }
 
     const context = this.#host.context;
+    if (targetPlatform === PLATFORM_IDS.SOCIALPETA) {
+      const page = await this.#resolveSearchPage(context, targetPlatform);
+      const targetUrl = text
+        ? buildSocialPetaSearchUrl(text, { maxDays: Number(this.#config?.search?.maxAdDays) || DEFAULT_MAX_AD_DAYS })
+        : SOCIALPETA_HOME;
+      try {
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+        await new Promise((r) => setTimeout(r, 1500));
+      } catch (error) {
+        if (signal?.aborted) throw error;
+      }
+      await page.bringToFront?.().catch?.(() => {});
+      const spSignals = await readSocialPetaSignals(page);
+      if (!spSignals.verificationRequired && !spSignals.loginRequired && this.#store().readHalt()) {
+        this.#store().clearHalt();
+      }
+      return {
+        opened: true,
+        platform: targetPlatform,
+        mode: text ? 'search' : 'home',
+        keyword: text || null,
+        url: spSignals.url,
+        title: spSignals.title,
+        state: spSignals.loginRequired ? 'login_required' : spSignals.verificationRequired ? 'verification_required' : 'ready',
+        proxy: { ok: true, server: proxy.server },
+        loginRequired: spSignals.loginRequired,
+        verificationRequired: spSignals.verificationRequired,
+        browser: { pid: this.#host.pid || null, port: this.#host.port },
+        page: describePage(page),
+        code: null,
+        message: spSignals.loginRequired
+          ? '广大大国际版 (socialpeta.com) 要求登录：请在弹出的专用 Edge 窗口内手动登录一次，专用 profile 将持久保留登录态。'
+          : spSignals.verificationRequired
+            ? '广大大页面出现人机验证：请在专用 Edge 窗口内手动完成滑块验证。'
+            : null,
+      };
+    }
+
     let page = await findPageByRole(context, 'prepare');
     if (!page || page.isClosed() || text) {
       page = await ensurePreparePage(context, { signal, navigate: !text });
@@ -642,8 +865,12 @@ export class BrowserController {
     }
 
     const signals = await readPageSignals(page);
+    if (!signals.verificationRequired && this.#store().readHalt()) {
+      this.#store().clearHalt();
+    }
     return {
       opened: true,
+      platform: targetPlatform,
       mode: text ? 'search' : 'home',
       keyword: text || null,
       url: signals.url,
@@ -667,7 +894,191 @@ export class BrowserController {
     return createStore({ stateDir: this.#paths.stateDir, controlDir: this.#paths.browserControlDir });
   }
 
-  async search({ query = '', limit, detail = true, download = false, preferNoWatermark = null, judge = false, profileId = null, stopAfter = 0, onItem = null, signal } = {}) {
+  /** 读取当前验证码/风控挂起状态（只读，不启动浏览器）。 */
+  haltStatus() {
+    return this.#store().readHalt();
+  }
+
+  /**
+   * 检查当前运行中的专用 Edge 是否仍停留在未完成的验证码或广大大登录页。
+   * 只附着已运行的专用 Edge，不主动新开进程。
+   */
+  async #inspectLiveTiktokVerification(halt = null) {
+    let context = this.#host?.context || null;
+    if (context) {
+      try {
+        context.pages();
+        const browser = this.#host.browser || context.browser?.();
+        if (browser && typeof browser.isConnected === 'function' && !browser.isConnected()) {
+          context = null;
+        }
+      } catch {
+        context = null;
+      }
+    }
+    if (!context) {
+      const proxy = await this.#proxyOption().catch(() => ({ ok: false }));
+      const attached = await tryAttachBrowserHost({
+        profile: this.#paths.browserProfileDir,
+        controlDir: this.#paths.browserControlDir,
+        proxy: proxy?.ok ? proxy.option : null,
+      }).catch(() => null);
+      if (attached?.started) {
+        this.#host = attached;
+        context = attached.context;
+      }
+    }
+    if (!context) {
+      return { browserRunning: false, hasTiktokPage: false, verificationRequired: false, loginRequired: false, url: null };
+    }
+    const allPages = (context.pages?.() || []).filter((p) => {
+      try { return !p.isClosed?.(); } catch { return false; }
+    });
+
+    // 检查广大大 (socialpeta.com) 标签页的验证码或未完成登录态
+    const spPages = allPages.filter((p) => {
+      try { return /^https?:\/\/([^/]+\.)?socialpeta\.com\b/i.test(String(p.url?.() || '')); } catch { return false; }
+    });
+    for (const spPage of spPages) {
+      const spSignals = await readSocialPetaSignals(spPage).catch(() => null);
+      if (spSignals?.verificationRequired) {
+        await spPage.bringToFront?.().catch?.(() => {});
+        return {
+          browserRunning: true,
+          platform: PLATFORM_IDS.SOCIALPETA,
+          verificationRequired: true,
+          loginRequired: false,
+          url: spSignals.url || null,
+        };
+      }
+      if (halt?.platform === PLATFORM_IDS.SOCIALPETA && halt?.reason === 'LOGIN_REQUIRED' && spSignals?.loginRequired) {
+        await spPage.bringToFront?.().catch?.(() => {});
+        return {
+          browserRunning: true,
+          platform: PLATFORM_IDS.SOCIALPETA,
+          verificationRequired: false,
+          loginRequired: true,
+          url: spSignals.url || null,
+        };
+      }
+    }
+
+    const pages = allPages.filter((p) => {
+      try {
+        return /^https?:\/\/([^/]+\.)?tiktok\.com\b/i.test(String(p.url?.() || ''));
+      } catch {
+        return false;
+      }
+    });
+    for (const page of pages) {
+      const signals = await readPageSignals(page).catch(() => null);
+      if (signals?.verificationRequired) {
+        await page.bringToFront?.().catch?.(() => {});
+        return {
+          browserRunning: true,
+          platform: PLATFORM_IDS.TIKTOK,
+          hasTiktokPage: true,
+          verificationRequired: true,
+          loginRequired: false,
+          url: signals.url || null,
+        };
+      }
+    }
+    return {
+      browserRunning: true,
+      hasTiktokPage: pages.length > 0,
+      verificationRequired: false,
+      loginRequired: false,
+      url: spPages[0]?.url?.() || pages[0]?.url?.() || null,
+    };
+  }
+
+  /**
+   * 解除验证码/登录挂起（对应设置页「已完成验证，解除挂起」与 tiktok_collect_resume 工具）：
+   * 若专用 Edge 当前页面上仍有未完成的验证码或未完成的广大大登录，则将该页置顶并提示用户先完成；
+   * 否则清理本地 control/halt.json 标记。
+   */
+  async resumeHalt() {
+    const store = this.#store();
+    const halt = store.readHalt();
+    const live = await this.#inspectLiveTiktokVerification(halt);
+    if (live.verificationRequired) {
+      return {
+        ok: false,
+        code: 'CAPTCHA_REQUIRED',
+        message: '检测到专用 Edge 窗口中仍有未完成的验证码，请先在 Edge 窗口内手动完成验证后再解除挂起。',
+        halt: halt || store.writeHalt({ reason: 'CAPTCHA_REQUIRED', platform: live.platform || 'tiktok', url: live.url }),
+      };
+    }
+    if (live.loginRequired) {
+      return {
+        ok: false,
+        code: 'LOGIN_REQUIRED',
+        message: '检测到专用 Edge 窗口中的广大大国际版 (socialpeta.com) 尚未完成登录，请先在弹出的 Edge 窗口内手动登录账号后再解除挂起。',
+        halt,
+      };
+    }
+    store.clearHalt();
+    return {
+      ok: true,
+      cleared: Boolean(halt),
+      halt: null,
+      message: halt ? '已解除挂起状态，现在可以继续采集。' : '当前没有挂起状态。',
+    };
+  }
+
+  /**
+   * 任务启动前的挂起守卫：
+   * - 若专用 Edge 打开的页面上确实还有未完成的验证码（或同平台的未完成登录），则置顶该页并阻止继续（不消耗关键词扩展 Token）；
+   * - 若用户已在 Edge 中手动完成登录/验证，或切换到了其他平台，或上次挂起的浏览器已关闭，则自动清理旧标记并放行。
+   */
+  async #guardHaltBeforeRun(targetPlatform = null) {
+    const store = this.#store();
+    const halt = store.readHalt();
+    if (!halt) return null;
+    if (targetPlatform && halt.platform && normalizePlatformId(halt.platform) !== normalizePlatformId(targetPlatform)) {
+      store.clearHalt();
+      return null;
+    }
+    const live = await this.#inspectLiveTiktokVerification(halt);
+    if (live.verificationRequired) {
+      return {
+        ok: false,
+        code: 'CAPTCHA_REQUIRED',
+        message: '专用 Edge 窗口中仍有未完成的安全验证。请先在弹出的 Edge 窗口内手动完成验证，再点击「开始采集」或「解除挂起」。',
+        halt,
+      };
+    }
+    if (live.loginRequired) {
+      return {
+        ok: false,
+        code: 'LOGIN_REQUIRED',
+        message: '专用 Edge 窗口中的广大大国际版 (socialpeta.com) 尚未登录。请先在弹出的 Edge 窗口手动登录一次（登录态会持久保留），再点击「开始采集」。',
+        halt,
+      };
+    }
+    store.clearHalt();
+    return null;
+  }
+
+  async search({
+    query = '',
+    limit,
+    detail = true,
+    download = false,
+    preferNoWatermark = null,
+    judge = false,
+    profileId = null,
+    stopAfter = 0,
+    onItem = null,
+    platform = null,
+    maxAdDays = null,
+    maxDurationSec = null,
+    signal,
+  } = {}) {
+    const targetPlatform = this.#resolvePlatform(platform);
+    const platformCheck = resolveReadyPlatform(targetPlatform);
+    if (!platformCheck.ok) return platformCheck;
     const text = String(query || '').trim();
     if (!text) {
       return { ok: false, code: 'INVALID_ARGUMENT', message: '关键词不能为空。' };
@@ -683,29 +1094,25 @@ export class BrowserController {
       }
     }
 
-    const halt = this.#store().readHalt();
-    if (halt) {
-      return {
-        ok: false,
-        code: 'CAPTCHA_REQUIRED',
-        message: `上次运行因验证码挂起（${halt.at || ''}）。请在 Edge 窗口内手动完成验证，然后调用 tiktok_collect_resume 或删除 control/halt.json 后重试。`,
-        halt,
-      };
-    }
+    const haltBlocked = await this.#guardHaltBeforeRun(targetPlatform);
+    if (haltBlocked) return haltBlocked;
 
-    const proxy = await this.#checkProxy();
+    const proxy = await this.#checkProxyForPlatform(targetPlatform);
     if (!proxy.ok) {
       return { ok: false, code: proxy.code, message: proxy.message, proxy: { ok: false, server: proxy.server } };
     }
 
-    const host = await this.#ensureHost({ signal });
+    const host = await this.#ensureHost({
+      signal,
+      allowDirectFallback: targetPlatform !== PLATFORM_IDS.TIKTOK,
+    });
     if (!host.ok) {
       return { ok: false, code: host.failure.code, message: host.failure.message };
     }
 
     const context = this.#host.context;
     const store = this.#store();
-    const searchPage = await ensurePage(context, 'search');
+    const searchPage = await this.#resolveSearchPage(context, targetPlatform);
     const getPage = (role) => ensurePage(context, role);
 
     const summary = await runSearch({
@@ -715,6 +1122,9 @@ export class BrowserController {
       config: this.#config,
       query: text,
       limit,
+      platform: targetPlatform,
+      maxAdDays,
+      maxDurationSec,
       stopAfter,
       onItem,
       detail,
@@ -749,10 +1159,8 @@ export class BrowserController {
     const noWatermark = preferNoWatermark === null
       ? this.#config?.download?.preferNoWatermark !== false
       : preferNoWatermark !== false;
-    const halt = this.#store().readHalt();
-    if (halt) {
-      return { ok: false, code: 'CAPTCHA_REQUIRED', message: `上次运行因验证码挂起（${halt.at || ''}）。请先在 Edge 窗口内手动完成验证。`, halt };
-    }
+    const haltBlocked = await this.#guardHaltBeforeRun();
+    if (haltBlocked) return haltBlocked;
 
     const proxy = await this.#checkProxy();
     if (!proxy.ok) {
@@ -1306,15 +1714,23 @@ export class BrowserController {
     judge = true,
     resume = true,
     pauseMs = 4000,
+    platform = null,
+    maxAdDays = null,
+    maxDurationSec = null,
     onProgress = null,
     signal,
   } = {}) {
+    const targetPlatform = this.#resolvePlatform(platform);
+    const platformCheck = resolveReadyPlatform(targetPlatform);
+    if (!platformCheck.ok) return platformCheck;
     const cleanSeeds = [...new Set((Array.isArray(seeds) ? seeds : String(seeds || '').split(/[\n,，;；]+/))
       .map((item) => String(item || '').trim())
       .filter(Boolean))].slice(0, 20);
     if (!cleanSeeds.length) return { ok: false, code: 'INVALID_ARGUMENT', message: '至少填写一个种子词。' };
     const dailyBlocked = this.#dailyBudgetBlocked();
     if (dailyBlocked) return dailyBlocked;
+    const haltBlocked = await this.#guardHaltBeforeRun(targetPlatform);
+    if (haltBlocked) return haltBlocked;
     // #tokenBudget() 始终返回预算对象（不设上限时为 Infinity），不再回落到 50000 默认值。
     const budget = this.#tokenBudget();
     const modelGateway = this.#modelGateway();
@@ -1325,6 +1741,7 @@ export class BrowserController {
       queryLanguage,
       contentLanguage,
       exclude,
+      platform: targetPlatform,
       gateway: modelGateway,
       budget,
       signal,
@@ -1335,6 +1752,7 @@ export class BrowserController {
     const keywords = [...new Set([...cleanSeeds, ...expansion.keywords])];
     const baseProgress = {
       phase: 'collecting',
+      platform: targetPlatform,
       keywords,
       expansion: { keywords: expansion.keywords, count: expansion.count },
     };
@@ -1348,6 +1766,9 @@ export class BrowserController {
       judge,
       resume,
       pauseMs,
+      platform: targetPlatform,
+      maxAdDays,
+      maxDurationSec,
       budget,
       modelGateway,
       downloadManager,
@@ -1356,6 +1777,7 @@ export class BrowserController {
     });
     return {
       ok: Boolean(result.ok),
+      platform: targetPlatform,
       seeds: cleanSeeds,
       keywords,
       expansion: {
@@ -1581,12 +2003,18 @@ export class BrowserController {
     judge = true,
     resume = true,
     pauseMs = 4000,
+    platform = null,
+    maxAdDays = null,
+    maxDurationSec = null,
     budget: externalBudget = null,
     modelGateway: externalGateway = null,
     downloadManager: externalDownloader = null,
     onProgress = null,
     signal,
   } = {}) {
+    const targetPlatform = this.#resolvePlatform(platform);
+    const platformCheck = resolveReadyPlatform(targetPlatform);
+    if (!platformCheck.ok) return platformCheck;
     const list = Array.isArray(keywords) ? keywords : String(keywords || '').split(/[,\n，]/);
     if (!list.map((k) => String(k || '').trim()).filter(Boolean).length) {
       return { ok: false, code: 'INVALID_ARGUMENT', message: 'keywords 不能为空。' };
@@ -1594,22 +2022,24 @@ export class BrowserController {
     const dailyBlocked = this.#dailyBudgetBlocked();
     if (dailyBlocked) return dailyBlocked;
     const store = this.#store();
-    const halt = store.readHalt();
-    if (halt) {
-      return {
-        ok: false,
-        code: 'CAPTCHA_REQUIRED',
-        message: '当前处于挂起状态，先在 Edge 里手动完成验证，然后删除 control/halt.json 或 resume。',
-        halt,
-      };
-    }
-    const proxy = await this.#checkProxy();
+    const haltBlocked = await this.#guardHaltBeforeRun(targetPlatform);
+    if (haltBlocked) return haltBlocked;
+    const proxy = await this.#checkProxyForPlatform(targetPlatform);
     if (!proxy.ok) return { ...proxy, ok: false };
 
-    const host = await this.#ensureHost();
-    if (!host.ok) return host;
+    const host = await this.#ensureHost({
+      signal,
+      allowDirectFallback: targetPlatform !== PLATFORM_IDS.TIKTOK,
+    });
+    if (!host.ok) {
+      return {
+        ok: false,
+        code: host.failure?.code || BROWSER_ERROR_CODES.LAUNCH_FAILED,
+        message: host.failure?.message || '启动专用 Edge 浏览器失败。',
+      };
+    }
     const context = this.#host.context;
-    const searchPage = await ensurePage(context, 'search');
+    const searchPage = await this.#resolveSearchPage(context, targetPlatform);
     const modelGateway = externalGateway || this.#modelGateway();
     const budget = externalBudget === null ? this.#tokenBudget() : externalBudget;
     const downloadManager = externalDownloader || this.#downloader();
@@ -1640,6 +2070,9 @@ export class BrowserController {
           judgePaths: this.#paths,
           query: args.query,
           limit: args.limit,
+          platform: targetPlatform,
+          maxAdDays,
+          maxDurationSec,
           stopAfter: args.stopAfter,
           onItem: args.onItem,
           detail: true,
@@ -1678,7 +2111,7 @@ export class BrowserController {
   async execute(name, args = {}, { signal } = {}) {
     switch (name) {
       case 'tiktok_open':
-        return this.open({ keyword: args.keyword, reuse: args.reuse !== false, signal });
+        return this.open({ keyword: args.keyword, reuse: args.reuse !== false, platform: args.platform, signal });
       case 'tiktok_search':
         return this.search({
           query: args.query,
@@ -1688,6 +2121,9 @@ export class BrowserController {
           preferNoWatermark: args.preferNoWatermark,
           judge: args.judge === true,
           profileId: args.profileId || null,
+          platform: args.platform,
+          maxAdDays: args.maxAdDays,
+          maxDurationSec: args.maxDurationSec,
           signal,
         });
       case 'tiktok_candidates':
@@ -1740,13 +2176,40 @@ export class BrowserController {
         return this.collect({
           keywords: args.keywords,
           maxPerRun: args.maxPerRun,
+          targetVideos: args.targetVideos,
           profileId: args.profileId || null,
           download: args.download !== false,
           judge: args.judge !== false,
           resume: args.resume !== false,
           pauseMs: args.pauseMs,
+          platform: args.platform,
+          maxAdDays: args.maxAdDays,
+          maxDurationSec: args.maxDurationSec,
           signal,
         });
+      case 'tiktok_expand_and_collect':
+        return this.expandAndCollect({
+          seeds: args.seeds,
+          targetCount: args.targetCount,
+          queryLanguage: args.queryLanguage,
+          contentLanguage: args.contentLanguage,
+          exclude: args.exclude,
+          profileId: args.profileId || null,
+          maxPerRun: args.maxPerRun,
+          targetVideos: args.targetVideos,
+          download: args.download !== false,
+          judge: args.judge !== false,
+          resume: args.resume === true,
+          pauseMs: args.pauseMs,
+          platform: args.platform,
+          maxAdDays: args.maxAdDays,
+          maxDurationSec: args.maxDurationSec,
+          signal,
+        });
+      case 'tiktok_platforms':
+        return this.platforms();
+      case 'tiktok_collect_resume':
+        return this.resumeHalt();
       case 'tiktok_report':
         return this.report({ sinceDays: args.sinceDays });
       case 'tiktok_config':

@@ -39,6 +39,13 @@ export class RunService {
     const maxPerRun = Math.max(1, Math.min(Number(input.maxPerRun) || 5, 50));
     // 本次采集数量：>0 时按「成功归档数」采集，采满即停；0/留空 = 旧行为。
     const targetVideos = Math.max(0, Math.min(Math.floor(Number(input.targetVideos) || 0), 200));
+    const platform = input.platform ? String(input.platform).trim().slice(0, 32) : undefined;
+    const maxAdDays = input.maxAdDays === '' || input.maxAdDays == null || !Number.isFinite(Number(input.maxAdDays))
+      ? undefined
+      : Math.max(0, Math.min(Math.floor(Number(input.maxAdDays)), 3650));
+    const maxDurationSec = input.maxDurationSec === '' || input.maxDurationSec == null || !Number.isFinite(Number(input.maxDurationSec))
+      ? undefined
+      : Math.max(0, Math.min(Math.floor(Number(input.maxDurationSec)), 600));
     const queryLanguage = String(input.queryLanguage || 'en').slice(0, 16);
     const contentLanguage = String(input.contentLanguage || 'auto').slice(0, 16);
     const exclude = textList(input.exclude, 30);
@@ -54,6 +61,7 @@ export class RunService {
       id,
       status: 'running',
       phase: 'expanding',
+      platform: platform || 'tiktok',
       seeds,
       keywords: [],
       profileId,
@@ -82,6 +90,9 @@ export class RunService {
       judge,
       resume,
       pauseMs,
+      platform,
+      maxAdDays,
+      maxDurationSec,
       onProgress: (progress) => {
         if (this.#job?.id !== id) return;
         this.#job = {

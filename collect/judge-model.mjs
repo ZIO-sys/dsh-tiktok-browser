@@ -224,7 +224,7 @@ export async function scoreWithModel({
     const result = await gateway.chat({
       kind: 'vision',
       messages: [{ role: 'user', content }],
-      maxTokens: 1600,
+      maxTokens: 4000,
       temperature: 0.2,
       budget,
       operation: 'judge',
@@ -290,7 +290,7 @@ export async function scoreWithModel({
         model: resolved.model,
         messages: [{ role: 'user', content }],
         temperature: 0.2,
-        max_tokens: 1600,
+        max_tokens: 4000,
         stream: false,
       }),
       signal: controller.signal,

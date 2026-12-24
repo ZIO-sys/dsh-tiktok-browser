@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ad-creative-collector": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "--package=dsh-tiktok-browser-local",
+        "ad-creative-collector-mcp"
+      ]
+    }
+  }
+}

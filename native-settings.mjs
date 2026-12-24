@@ -224,6 +224,7 @@ export function createNativeSettingsRoute({
       download: controller.downloadStatus(),
       dedup: controller.dedupStatus(),
       retry: controller.retryStatus(),
+      halt: controller.haltStatus(),
       proxyPool: controller.proxyPoolStatus(),
       feedback: (() => {
         const value = controller.listCandidateFeedback({});
@@ -323,6 +324,15 @@ export function createNativeSettingsRoute({
           case '/run/stop':
             if (!run) throw fail('任务服务未就绪。', 503);
             return send(res, 200, run.stop());
+          case '/halt/resume':
+            return send(res, 200, await controller.resumeHalt());
+          case '/halt/open':
+            return send(res, 200, await controller.open({
+              keyword: typeof input.keyword === 'string' ? input.keyword : '',
+              platform: typeof input.platform === 'string' && input.platform
+                ? input.platform
+                : (controller.haltStatus()?.platform || undefined),
+            }));
           case '/profiles/material/build':
             return send(res, 200, await controller.profileBuild(input));
           case '/profiles/material/save':

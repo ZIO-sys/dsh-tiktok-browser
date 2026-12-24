@@ -117,6 +117,8 @@ export async function runCollect({
           'skippedSeen',
           'skippedLanguage',
           'skippedAspect',
+          'skippedDuration',
+          'skippedRecency',
           'duplicateSkipped',
         ]) {
           shown[key] = Number(totals[key] || 0) + Number(live[key] || 0);
@@ -281,6 +283,8 @@ function emptyTotals() {
     skippedSeen: 0,
     skippedLanguage: 0,
     skippedAspect: 0,
+    skippedDuration: 0,
+    skippedRecency: 0,
     duplicateSkipped: 0,
     duplicateChecked: 0,
     duplicateHashFailed: 0,
@@ -307,6 +311,8 @@ function pickCounts(outcome) {
     skippedSeen: Number(outcome?.skippedSeen) || 0,
     skippedLanguage: Number(outcome?.skippedLanguage) || 0,
     skippedAspect: Number(outcome?.skippedAspect) || 0,
+    skippedDuration: Number(outcome?.skippedDuration) || 0,
+    skippedRecency: Number(outcome?.skippedRecency) || 0,
     duplicateSkipped: Number(outcome?.duplicateSkipped) || 0,
     duplicateChecked: Number(outcome?.duplicateChecked) || 0,
     duplicateHashFailed: Number(outcome?.duplicateHashFailed) || 0,
@@ -324,7 +330,7 @@ function pickCounts(outcome) {
 function addCounts(totals, outcome) {
   const row = pickCounts(outcome);
   totals.keywords += 1;
-  for (const key of ['found', 'fresh', 'extracted', 'downloaded', 'failed', 'skippedSeen', 'skippedLanguage', 'skippedAspect', 'duplicateSkipped', 'duplicateChecked', 'duplicateHashFailed', 'retryQueued', 'retryExhausted', 'prefilterSkipped', 'prefilterTokensSaved', 'accepted', 'rejected', 'succeeded']) {
+  for (const key of ['found', 'fresh', 'extracted', 'downloaded', 'failed', 'skippedSeen', 'skippedLanguage', 'skippedAspect', 'skippedDuration', 'skippedRecency', 'duplicateSkipped', 'duplicateChecked', 'duplicateHashFailed', 'retryQueued', 'retryExhausted', 'prefilterSkipped', 'prefilterTokensSaved', 'accepted', 'rejected', 'succeeded']) {
     totals[key] += row[key];
   }
 }

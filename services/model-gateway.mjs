@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { isRetryableModelError, nextDelay } from './retry.mjs';
+import { resolveStandaloneDshOpenAIRoute } from './standalone-dsh-models.mjs';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8000/v1';
 const DEFAULT_MODEL = 'gpt-4o-mini';
@@ -344,13 +345,29 @@ export function createModelGateway({
 } = {}) {
   function describe(kind = 'vision') {
     const route = resolveModelRoute({ config, kind, env, dshRoot, agentDefaultModel });
+    const hasDshHost = typeof llm?.stream === 'function' && typeof llm?.resolveModelInfo === 'function';
+    if (route.source === 'dsh' && !hasDshHost) {
+      const bridged = resolveStandaloneDshOpenAIRoute({ route, config, env, dshRoot });
+      if (bridged) {
+        return {
+          source: route.source,
+          provider: route.provider,
+          model: bridged.model,
+          baseUrl: bridged.baseUrl || null,
+          credentialSource: bridged.credentialSource,
+          configured: Boolean(bridged.apiKey && bridged.baseUrl),
+        };
+      }
+    }
     return {
       source: route.source,
       provider: route.provider,
       model: route.model,
       baseUrl: route.baseUrl || null,
       credentialSource: route.credentialSource,
-      configured: route.source === 'dsh' ? Boolean(route.provider && route.model) : Boolean(route.apiKey && route.baseUrl),
+      configured: route.source === 'dsh'
+        ? Boolean(hasDshHost && route.provider && route.model)
+        : Boolean(route.apiKey && route.baseUrl),
     };
   }
 
@@ -382,14 +399,19 @@ export function createModelGateway({
         });
       }
       const prepared = [{ role: 'system', content: system }, ...messages].filter((message, index) => index > 0 || message.content);
+      const hasDshHost = typeof llm?.stream === 'function' && typeof llm?.resolveModelInfo === 'function';
+      const standaloneBridged = route.source === 'dsh' && !hasDshHost
+        ? resolveStandaloneDshOpenAIRoute({ route, config, env, dshRoot })
+        : null;
+      const effectiveOpenAIRoute = route.source === 'dsh' ? standaloneBridged : route;
       let outcome = null;
       let attempts = 0;
       for (let attempt = 1; attempt <= retries + 1; attempt += 1) {
         attempts = attempt;
         try {
-          outcome = route.source === 'dsh'
+          outcome = route.source === 'dsh' && (hasDshHost || !effectiveOpenAIRoute)
             ? await dshChat({ route, messages, system, maxTokens, llm, attachments, sessionId, signal })
-            : await openAIChat({ route, messages: prepared, maxTokens, temperature, signal, fetchImpl });
+            : await openAIChat({ route: effectiveOpenAIRoute, messages: prepared, maxTokens, temperature, signal, fetchImpl });
           break;
         } catch (error) {
           const retryable = isRetryableModelError(error?.code);

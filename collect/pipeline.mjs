@@ -6,6 +6,16 @@ import { archiveCandidate } from './archive.mjs';
 import { CANDIDATE_STATUS } from './store.mjs';
 import { judgeCandidate } from './judge.mjs';
 import { aspectVerdict } from './judge-rule.mjs';
+import { probeVideoMetadata } from './mp4-probe.mjs';
+import { PLATFORM_IDS, normalizePlatformId } from '../platforms/registry.mjs';
+import {
+  DEFAULT_MAX_AD_DAYS,
+  DEFAULT_MAX_DURATION_SEC,
+  collectSocialPetaSearchCandidates,
+  evaluateSocialPetaPolicy,
+  readSocialPetaSignals,
+  resolveSocialPetaVideoDetail,
+} from '../platforms/socialpeta.mjs';
 import { detectLanguage, judgeLanguage } from '../services/language-detect.mjs';
 import { resolveDedupOptions, createDedupIndex, videoHash, textKey, evaluateCandidate } from '../services/dedup.mjs';
 import { isRetryableDownloadError } from '../services/retry.mjs';
@@ -143,11 +153,12 @@ export function dropCandidateArtifacts(candidate, options = {}) {
   return { mode: 'unlink', files: targets.map((target) => ({ target })) };
 }
 
-/** 读页面状态：验证码/封禁需要整体挂起。 */
+/** 读页面状态：验证码/封禁需要整体挂起（避免裸单词 verify 误伤普通作品文案，并修复中文词边界）。 */
 async function readSignals(page) {
   return page
     .evaluate(() => {
       const body = (document.body?.innerText || '').slice(0, 4000);
+      const title = document.title || '';
       const visible = (selector) => {
         const el = document.querySelector(selector);
         if (!el) return false;
@@ -156,13 +167,19 @@ async function readSignals(page) {
       };
       return {
         url: location.href,
-        title: document.title,
+        title,
         verification:
           visible('iframe[src*="captcha"]') ||
+          visible('#tiktok-verify-ele') ||
+          visible('[id*="captcha-verify"]') ||
+          visible('[class*="captcha-verify"]') ||
+          visible('[class*="secsdk-captcha"]') ||
+          visible('[class*="captcha_verify"]') ||
           visible('div[class*="captcha"]') ||
-          visible('[data-e2e="captcha"]') ||
-          /\b(Verify|verification|验证码|安全验证)\b/i.test(body),
-        blocked: /\b(Access Denied|Something went wrong|Forbidden|访问受限)\b/i.test(body),
+          visible('[data-e2e*="captcha"]') ||
+          /^(?:Verify(?:\s+to\s+continue)?|Security\s+(?:Check|Verification)|验证码|安全验证)(?:\s*[-|·]\s*TikTok)?\s*$/i.test(title) ||
+          /(Verify to continue|Drag the slider|Drag the puzzle|Fit the puzzle|Select 2 objects|Select two objects|Verify you are human|Security verification|Complete the verification|请完成安全验证|完成安全验证|安全验证|拖动滑块|旋转图片|点击相同形状|请完成验证|请输入验证码)/i.test(body),
+        blocked: /\b(Access Denied|Something went wrong|Forbidden)\b|访问受限/i.test(body),
       };
     })
     .catch(() => ({ url: page.url(), title: null, verification: false, blocked: false }));
@@ -241,6 +258,9 @@ export async function runSearch({
   config = {},
   query,
   limit,
+  platform = PLATFORM_IDS.TIKTOK,
+  maxAdDays = null,
+  maxDurationSec = null,
   // 目标模式：本次还需要多少个「成功归档」就达标；>0 时每处理完一条候选就检查一次，达标即停。
   stopAfter = 0,
   // 每处理完一条候选就回调一次实时计数，供批量采集把进度推给设置页。
@@ -264,6 +284,16 @@ export async function runSearch({
   logger,
 }) {
   const startedAt = Date.now();
+  const canonicalPlatform = normalizePlatformId(platform);
+  const isSocialPeta = canonicalPlatform === PLATFORM_IDS.SOCIALPETA;
+  const rawMaxAdDays = maxAdDays ?? config?.search?.maxAdDays;
+  const rawMaxDurationSec = maxDurationSec ?? config?.search?.maxDurationSec;
+  const effectiveMaxAdDays = Number(rawMaxAdDays) > 0
+    ? Number(rawMaxAdDays)
+    : (isSocialPeta ? DEFAULT_MAX_AD_DAYS : 0);
+  const effectiveMaxDurationSec = Number(rawMaxDurationSec) > 0
+    ? Number(rawMaxDurationSec)
+    : (isSocialPeta ? DEFAULT_MAX_DURATION_SEC : 0);
   const maxResults = Math.max(1, Math.min(Number(limit) || Number(config?.search?.maxResultsPerKeyword) || 25, 200));
   const goalRemaining = Math.max(0, Math.floor(Number(stopAfter) || 0));
   const minDelay = Number(config?.collect?.minDelayMs) || 800;
@@ -287,6 +317,7 @@ export async function runSearch({
 
   const summary = {
     ok: false,
+    platform: canonicalPlatform,
     query,
     limit: maxResults,
     found: 0,
@@ -304,6 +335,8 @@ export async function runSearch({
     skippedSeen: 0,
     skippedLanguage: 0,
     skippedAspect: 0,
+    skippedDuration: 0,
+    skippedRecency: 0,
     duplicateSkipped: 0,
     duplicateChecked: 0,
     duplicateHashFailed: 0,
@@ -345,6 +378,8 @@ export async function runSearch({
         skippedSeen: summary.skippedSeen,
         skippedLanguage: summary.skippedLanguage,
         skippedAspect: summary.skippedAspect,
+        skippedDuration: summary.skippedDuration,
+        skippedRecency: summary.skippedRecency,
         duplicateSkipped: summary.duplicateSkipped,
         halted: summary.halted,
         budgetExhausted: summary.budgetExhausted,
@@ -356,70 +391,104 @@ export async function runSearch({
     }
   };
 
-  const target = searchUrl(query);
-  if (!isAllowedUrl(target)) {
-    summary.code = 'INVALID_URL';
-    summary.message = '只允许访问 tiktok.com 页面。';
-    return summary;
-  }
+  let collectedCards = [];
+  if (isSocialPeta) {
+    const spCollected = await collectSocialPetaSearchCandidates(searchPage, {
+      query,
+      limit: maxResults,
+      maxDays: effectiveMaxAdDays || DEFAULT_MAX_AD_DAYS,
+      maxDurationSec: effectiveMaxDurationSec || DEFAULT_MAX_DURATION_SEC,
+      enforce9x16: true,
+      signal,
+    });
+    if (!spCollected.ok) {
+      await searchPage.bringToFront?.().catch?.(() => {});
+      if (spCollected.code === 'CAPTCHA_REQUIRED' || spCollected.code === 'LOGIN_REQUIRED') {
+        const halt = store.writeHalt({
+          reason: spCollected.code,
+          platform: canonicalPlatform,
+          url: spCollected.url,
+          query,
+        });
+        summary.halt = halt;
+      }
+      summary.halted = true;
+      summary.code = spCollected.code || 'SOCIALPETA_SEARCH_FAILED';
+      summary.message = spCollected.message || '广大大国际版 (socialpeta.com) 检索中断。';
+      summary.durationMs = Date.now() - startedAt;
+      return summary;
+    }
+    collectedCards = spCollected.candidates;
+  } else {
+    const target = searchUrl(query);
+    if (!isAllowedUrl(target)) {
+      summary.code = 'INVALID_URL';
+      summary.message = '只允许访问 tiktok.com 页面。';
+      return summary;
+    }
 
-  await searchPage.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch((error) => {
-    logger?.warn?.('搜索页导航失败', error?.message);
-  });
-  await sleep(1500);
+    await searchPage.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch((error) => {
+      logger?.warn?.('搜索页导航失败', error?.message);
+    });
+    await sleep(1500);
 
-  const first = await readSignals(searchPage);
-  if (first.verification) {
-    const halt = store.writeHalt({ reason: 'CAPTCHA_REQUIRED', url: first.url, query });
-    summary.halted = true;
-    summary.code = 'CAPTCHA_REQUIRED';
-    summary.message = '搜索页出现验证码，已挂起。请在 Edge 窗口内手动完成验证后重试。';
-    summary.halt = halt;
-    return summary;
-  }
-  if (first.blocked) {
-    summary.code = 'PAGE_BLOCKED';
-    summary.message = '搜索页被拦截（Access Denied / Forbidden）。请检查代理出口。';
-    return summary;
-  }
+    const first = await readSignals(searchPage);
+    if (first.verification) {
+      await searchPage.bringToFront?.().catch?.(() => {});
+      const halt = store.writeHalt({ reason: 'CAPTCHA_REQUIRED', platform: canonicalPlatform, url: first.url, query });
+      summary.halted = true;
+      summary.code = 'CAPTCHA_REQUIRED';
+      summary.message = '搜索页出现 TikTok 安全验证，已暂停采集。请在弹出的 Edge 窗口内手动完成验证，然后点击「解除挂起」或重新「开始采集」。';
+      summary.halt = halt;
+      return summary;
+    }
+    if (first.blocked) {
+      summary.code = 'PAGE_BLOCKED';
+      summary.message = '搜索页被拦截（Access Denied / Forbidden）。请检查代理出口。';
+      return summary;
+    }
 
-  const collected = await collectSearchCards(searchPage, {
-    limit: maxResults,
-    maxRounds: Math.max(4, Math.ceil(maxResults / 10) + 3),
-    pauseMs: 1200,
-    signal,
-  });
-  summary.found = collected.cards.length;
+    const collected = await collectSearchCards(searchPage, {
+      limit: maxResults,
+      maxRounds: Math.max(4, Math.ceil(maxResults / 10) + 3),
+      pauseMs: 1200,
+      signal,
+    });
+    collectedCards = collected.cards;
+  }
+  summary.found = collectedCards.length;
 
   const seen = store.loadSeen();
-  const freshCards = collected.cards.filter((card) => !seen.has(card.videoId));
-  summary.skippedSeen = collected.cards.length - freshCards.length;
+  const freshCards = collectedCards.filter((card) => !seen.has(card.videoId));
+  summary.skippedSeen = collectedCards.length - freshCards.length;
   summary.fresh = freshCards.length;
 
   if (!detail) {
     for (const card of freshCards) {
-      store.markSeen(card.videoId, { query, channel: 'search' });
+      store.markSeen(card.videoId, { query, channel: isSocialPeta ? 'socialpeta' : 'search' });
       store.upsertCandidate({
         videoId: card.videoId,
+        platform: canonicalPlatform,
         url: card.url,
         query,
         status: CANDIDATE_STATUS.DISCOVERED,
-        title: card.title,
-        author: { uniqueId: card.author },
+        title: card.title || card.desc || null,
+        author: typeof card.author === 'object' ? card.author : { uniqueId: card.author },
       });
     }
     summary.ok = true;
     summary.candidates = freshCards.map((card) => ({
       videoId: card.videoId,
+      platform: canonicalPlatform,
       url: card.url,
-      title: card.title,
+      title: card.title || card.desc || null,
       status: CANDIDATE_STATUS.DISCOVERED,
     }));
     summary.durationMs = Date.now() - startedAt;
     return summary;
   }
 
-  const videoPage = await getPage('video');
+  const videoPage = isSocialPeta ? searchPage : await getPage('video');
   for (let index = 0; index < freshCards.length; index += 1) {
     try {
     signal?.throwIfAborted?.();
@@ -430,29 +499,117 @@ export async function runSearch({
     }
     const card = freshCards[index];
 
-    const signals = await readSignals(videoPage);
-    if (signals.verification) {
-      store.writeHalt({ reason: 'CAPTCHA_REQUIRED', url: signals.url, query, videoId: card.videoId });
-      summary.halted = true;
-      summary.code = 'CAPTCHA_REQUIRED';
-      summary.message = '作品页出现验证码，已挂起。请在 Edge 窗口内手动完成验证后重试。';
-      break;
+    if (isSocialPeta) {
+      const spSignals = await readSocialPetaSignals(searchPage);
+      if (spSignals.verificationRequired || spSignals.loginRequired) {
+        await searchPage.bringToFront?.().catch?.(() => {});
+        const reason = spSignals.verificationRequired ? 'CAPTCHA_REQUIRED' : 'LOGIN_REQUIRED';
+        store.writeHalt({ reason, platform: canonicalPlatform, url: spSignals.url, query, videoId: card.videoId });
+        summary.halted = true;
+        summary.code = reason;
+        summary.message = spSignals.verificationRequired
+          ? '广大大页面出现安全验证，已暂停采集。请在专用 Edge 窗口手动完成验证后解除挂起。'
+          : '广大大登录状态已过期，请在专用 Edge 窗口重新登录后继续采集。';
+        break;
+      }
+      store.markSeen(card.videoId, { query, channel: 'socialpeta' });
+      const prePolicy = evaluateSocialPetaPolicy(card, {
+        maxDays: effectiveMaxAdDays || DEFAULT_MAX_AD_DAYS,
+        maxDurationSec: effectiveMaxDurationSec || DEFAULT_MAX_DURATION_SEC,
+      });
+      if (!prePolicy.ok) {
+        const statusMap = {
+          SKIPPED_RECENCY: CANDIDATE_STATUS.SKIPPED_RECENCY,
+          SKIPPED_DURATION: CANDIDATE_STATUS.SKIPPED_DURATION,
+          SKIPPED_ASPECT: CANDIDATE_STATUS.SKIPPED_ASPECT,
+        };
+        const skippedRecord = {
+          ...card,
+          platform: canonicalPlatform,
+          query,
+          status: statusMap[prePolicy.reasonCode] || CANDIDATE_STATUS.SKIPPED_RECENCY,
+          policyReason: prePolicy.reason,
+        };
+        store.upsertCandidate(skippedRecord);
+        summary.extracted += 1;
+        if (prePolicy.reasonCode === 'SKIPPED_DURATION') summary.skippedDuration += 1;
+        else if (prePolicy.reasonCode === 'SKIPPED_ASPECT') summary.skippedAspect += 1;
+        else summary.skippedRecency += 1;
+        summary.candidates.push(skippedRecord);
+        continue;
+      }
+    } else {
+      const signals = await readSignals(videoPage);
+      if (signals.verification) {
+        await videoPage.bringToFront?.().catch?.(() => {});
+        store.writeHalt({ reason: 'CAPTCHA_REQUIRED', platform: canonicalPlatform, url: signals.url, query, videoId: card.videoId });
+        summary.halted = true;
+        summary.code = 'CAPTCHA_REQUIRED';
+        summary.message = '作品页出现 TikTok 安全验证，已暂停采集。请在弹出的 Edge 窗口内手动完成验证，然后点击「解除挂起」或重新「开始采集」。';
+        break;
+      }
+      store.markSeen(card.videoId, { query, channel: 'search' });
     }
 
-    store.markSeen(card.videoId, { query, channel: 'search' });
-    const result = await extractVideoDetail(videoPage, {
-      videoId: card.videoId,
-      url: card.url,
-      waitMs: 1500,
-    });
+    const result = isSocialPeta
+      ? await resolveSocialPetaVideoDetail(searchPage, card, { signal })
+      : await extractVideoDetail(videoPage, {
+          videoId: card.videoId,
+          url: card.url,
+          waitMs: 1500,
+        });
+
+    if (!result.ok && !isSocialPeta) {
+      const afterSignals = await readSignals(videoPage);
+      if (afterSignals.verification) {
+        await videoPage.bringToFront?.().catch?.(() => {});
+        store.writeHalt({ reason: 'CAPTCHA_REQUIRED', platform: canonicalPlatform, url: afterSignals.url || card.url, query, videoId: card.videoId });
+        summary.halted = true;
+        summary.code = 'CAPTCHA_REQUIRED';
+        summary.message = '作品页出现 TikTok 安全验证，已暂停采集。请在弹出的 Edge 窗口内手动完成验证，然后点击「解除挂起」或重新「开始采集」。';
+        break;
+      }
+    }
 
     if (result.ok && result.data) {
       let candidate = {
         ...result.data,
+        platform: result.data.platform || canonicalPlatform,
         query,
         status: CANDIDATE_STATUS.EXTRACTED,
         channel: result.channel,
       };
+
+      // 通用天数与时长硬性过滤（SocialPeta 默认 <=30天 & <60s；TikTok 配置了 maxAdDays / maxDurationSec 时同样生效）
+      if (effectiveMaxAdDays > 0 && Number(candidate.createTime) > 0) {
+        const ageDays = (Date.now() - Number(candidate.createTime) * 1000) / 86_400_000;
+        if (ageDays > effectiveMaxAdDays + 1) {
+          candidate = {
+            ...candidate,
+            status: CANDIDATE_STATUS.SKIPPED_RECENCY,
+            policyReason: `发布距今 ${ageDays.toFixed(1)} 天超过上限 ${effectiveMaxAdDays} 天`,
+          };
+          store.upsertCandidate(candidate);
+          summary.extracted += 1;
+          summary.skippedRecency += 1;
+          summary.candidates.push(candidate);
+          continue;
+        }
+      }
+      if (effectiveMaxDurationSec > 0 && Number.isFinite(Number(candidate.duration)) && Number(candidate.duration) > 0) {
+        if (Number(candidate.duration) >= effectiveMaxDurationSec) {
+          candidate = {
+            ...candidate,
+            status: CANDIDATE_STATUS.SKIPPED_DURATION,
+            policyReason: `视频时长 ${candidate.duration}s 不满足 < ${effectiveMaxDurationSec}s 要求`,
+          };
+          store.upsertCandidate(candidate);
+          summary.extracted += 1;
+          summary.skippedDuration += 1;
+          summary.candidates.push(candidate);
+          continue;
+        }
+      }
 
       // P1-5：下载/判定之前先看文案语言，语言不符直接留记录，省流量与 token。
       const languageResult = applyLanguageFilter(candidate, contentLanguage);
@@ -472,21 +629,31 @@ export async function runSearch({
         continue;
       }
 
-      // 画幅硬性要求：只收 9:16 竖屏。不符合（含分辨率未知）直接留记录，不下载、不判定。
-      const aspectResult = applyAspectFilter(candidate);
-      candidate = aspectResult.candidate;
-      if (aspectResult.skip) {
-        candidate = { ...candidate, status: CANDIDATE_STATUS.SKIPPED_ASPECT, aspectCheckedAt: new Date().toISOString() };
-        store.upsertCandidate(candidate);
-        summary.extracted += 1;
-        summary.skippedAspect += 1;
-        summary.candidates.push(candidate);
-        if (batchEvery > 0 && (index + 1) % batchEvery === 0 && index + 1 < freshCards.length) {
-          await sleep(batchPauseMs);
-        } else {
-          await sleep(randomBetween(minDelay, maxDelay));
+      // 画幅硬性要求：只收 9:16 竖屏。
+      // 对于广大大等在服务端已挂 `ads_format=["9:16"]` 但列表 JSON 可能不含像素 width/height 的平台，
+      // 允许下载后立刻用本地 MP4 Box / FFmpeg 探针读取真实宽高复核（不合格立即删源，绝不调视觉模型）。
+      const deferAspectUntilProbed =
+        isSocialPeta &&
+        download &&
+        Boolean(downloadsDir) &&
+        !(Number(candidate?.video?.width) > 0 && Number(candidate?.video?.height) > 0);
+
+      if (!deferAspectUntilProbed) {
+        const aspectResult = applyAspectFilter(candidate);
+        candidate = aspectResult.candidate;
+        if (aspectResult.skip) {
+          candidate = { ...candidate, status: CANDIDATE_STATUS.SKIPPED_ASPECT, aspectCheckedAt: new Date().toISOString() };
+          store.upsertCandidate(candidate);
+          summary.extracted += 1;
+          summary.skippedAspect += 1;
+          summary.candidates.push(candidate);
+          if (batchEvery > 0 && (index + 1) % batchEvery === 0 && index + 1 < freshCards.length) {
+            await sleep(batchPauseMs);
+          } else {
+            await sleep(randomBetween(minDelay, maxDelay));
+          }
+          continue;
         }
-        continue;
       }
 
       // P2-1：下载前先用文案判重。文案几乎照抄（Jaccard ≥ 0.95）的候选直接跳过，不下载、不判定。
@@ -531,10 +698,12 @@ export async function runSearch({
               keyword: query,
               preferNoWatermark: noWatermark,
               signal,
-              refresh: async (videoId) => {
-                const again = await extractVideoDetail(videoPage, { videoId, url: card.url, waitMs: 1500 });
-                return again.ok ? again.data : null;
-              },
+              refresh: isSocialPeta
+                ? null
+                : async (videoId) => {
+                    const again = await extractVideoDetail(videoPage, { videoId, url: card.url, waitMs: 1500 });
+                    return again.ok ? again.data : null;
+                  },
             })
           : await archiveCandidate({
               page: videoPage,
@@ -543,10 +712,12 @@ export async function runSearch({
               keyword: query,
               preferNoWatermark: noWatermark,
               logger,
-              refresh: async (videoId) => {
-                const again = await extractVideoDetail(videoPage, { videoId, url: card.url, waitMs: 1500 });
-                return again.ok ? again.data : null;
-              },
+              refresh: isSocialPeta
+                ? null
+                : async (videoId) => {
+                    const again = await extractVideoDetail(videoPage, { videoId, url: card.url, waitMs: 1500 });
+                    return again.ok ? again.data : null;
+                  },
             });
 
         if (archived.ok) {
@@ -564,6 +735,63 @@ export async function runSearch({
           };
           summary.downloaded += 1;
           if (!judge) summary.succeeded += 1;
+
+          // 下载后用本地 MP4 Box / FFmpeg 探针复核真实分辨率与真实时长（填补列表缺失像素宽高并拦截伪报时长）
+          if (deferAspectUntilProbed || (effectiveMaxDurationSec > 0 && !(Number(candidate.duration) > 0))) {
+            const probed = probeVideoMetadata(archived.file);
+            if (probed.width && probed.height) {
+              candidate = {
+                ...candidate,
+                video: {
+                  ...candidate.video,
+                  width: probed.width,
+                  height: probed.height,
+                },
+              };
+            }
+            if (!(Number(candidate.duration) > 0) && Number(probed.duration) > 0) {
+              candidate = { ...candidate, duration: probed.duration };
+            }
+            const realDuration = Number(probed.duration ?? candidate.duration);
+            if (effectiveMaxDurationSec > 0 && Number.isFinite(realDuration) && realDuration >= effectiveMaxDurationSec) {
+              try { dropCandidateArtifacts(candidate); } catch {}
+              summary.downloaded -= 1;
+              if (!judge) summary.succeeded -= 1;
+              candidate = {
+                ...candidate,
+                archive: null,
+                duration: realDuration,
+                status: CANDIDATE_STATUS.SKIPPED_DURATION,
+                policyReason: `本地 MP4 实测时长 ${realDuration}s 不满足 < ${effectiveMaxDurationSec}s 要求`,
+              };
+              store.upsertCandidate(candidate);
+              summary.extracted += 1;
+              summary.skippedDuration += 1;
+              summary.candidates.push(candidate);
+              continue;
+            }
+            if (deferAspectUntilProbed) {
+              const postAspect = applyAspectFilter(candidate);
+              candidate = postAspect.candidate;
+              if (postAspect.skip) {
+                try { dropCandidateArtifacts(candidate); } catch {}
+                summary.downloaded -= 1;
+                if (!judge) summary.succeeded -= 1;
+                candidate = {
+                  ...candidate,
+                  archive: null,
+                  status: CANDIDATE_STATUS.SKIPPED_ASPECT,
+                  aspectCheckedAt: new Date().toISOString(),
+                };
+                store.upsertCandidate(candidate);
+                summary.extracted += 1;
+                summary.skippedAspect += 1;
+                summary.candidates.push(candidate);
+                continue;
+              }
+            }
+          }
+
           // P2-3：下载成功即出队（之前失败过的条目不再重试）。
           retryQueue?.resolve(candidate.videoId, { ok: true });
           summary.archived.push({
@@ -793,6 +1021,7 @@ export async function runSearch({
 
   store.recordRun({
     type: 'search',
+    platform: canonicalPlatform,
     query,
     found: summary.found,
     fresh: summary.fresh,
@@ -803,6 +1032,8 @@ export async function runSearch({
     downloadFailed: summary.downloadFailed,
     skippedLanguage: summary.skippedLanguage,
     skippedAspect: summary.skippedAspect,
+    skippedDuration: summary.skippedDuration,
+    skippedRecency: summary.skippedRecency,
     duplicateSkipped: summary.duplicateSkipped,
     duplicateChecked: summary.duplicateChecked,
     duplicateHashFailed: summary.duplicateHashFailed,

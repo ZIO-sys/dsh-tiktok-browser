@@ -17,5 +17,7 @@ dev/
 .DS_Store
 Thumbs.db
 *.log
+*.bak*
+*.tgz
 .idea/
 .vscode/

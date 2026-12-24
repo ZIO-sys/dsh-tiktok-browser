@@ -84,6 +84,22 @@ async function hasText(page, pattern) {
   }
 }
 
+export const CAPTCHA_SELECTORS = [
+  'iframe[src*="captcha"]',
+  '#tiktok-verify-ele',
+  '[id*="captcha-verify"]',
+  '[class*="captcha-verify"]',
+  '[class*="secsdk-captcha"]',
+  '[class*="captcha_verify"]',
+  'div[class*="captcha"]',
+  '[data-e2e*="captcha"]',
+].join(', ');
+
+export const CAPTCHA_TITLE_PATTERN = /^(?:Verify(?:\s+to\s+continue)?|Security\s+(?:Check|Verification)|验证码|安全验证)(?:\s*[-|·]\s*TikTok)?\s*$/i;
+
+// 避免裸单词 \b(Verify|verification)\b 误伤作品文案/评论中的普通英文词 "verify"，同时去掉中文两侧失效的 ASCII \b 词边界。
+export const CAPTCHA_TEXT_PATTERN = /(Verify to continue|Drag the slider|Drag the puzzle|Fit the puzzle|Select 2 objects|Select two objects|Verify you are human|Security verification|Complete the verification|请完成安全验证|完成安全验证|安全验证|拖动滑块|旋转图片|点击相同形状|请完成验证|请输入验证码)/i;
+
 /**
  * 判定页面当前状态：登录墙、验证码、地区/网络拦截。
  */
@@ -99,11 +115,12 @@ export async function readPageSignals(page) {
   const loginRequired =
     /\/login/i.test(url) ||
     (await isVisible(page, '[data-e2e="login-modal"], [data-e2e="login-button"], div[role="dialog"] form')) ||
-    (await hasText(page, /\b(Log in|Sign up|登录|注册)\b/));
+    (await hasText(page, /\b(Log in|Sign up)\b|(登录|注册)/));
   const verificationRequired =
-    (await isVisible(page, 'iframe[src*="captcha"], div[class*="captcha"], [data-e2e="captcha"]')) ||
-    (await hasText(page, /\b(Verify|verification|验证码|安全验证)\b/));
-  const blocked = await hasText(page, /\b(Access Denied|Something went wrong|Forbidden|访问受限)\b/);
+    CAPTCHA_TITLE_PATTERN.test(title) ||
+    (await isVisible(page, CAPTCHA_SELECTORS)) ||
+    (await hasText(page, CAPTCHA_TEXT_PATTERN));
+  const blocked = await hasText(page, /\b(Access Denied|Something went wrong|Forbidden)\b|访问受限/);
   return { url, title, loginRequired, verificationRequired, blocked };
 }
 

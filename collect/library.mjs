@@ -163,7 +163,7 @@ export async function describeWithModel({
     const result = await gateway.chat({
       kind: 'vision',
       messages: [{ role: 'user', content }],
-      maxTokens: 800,
+      maxTokens: 4000,
       temperature: 0.2,
       budget,
       operation: 'sample_describe',
@@ -189,7 +189,7 @@ export async function describeWithModel({
         model: resolved.model,
         messages: [{ role: 'user', content }],
         temperature: 0.2,
-        max_tokens: 800,
+        max_tokens: 4000,
         stream: false,
       }),
       signal: controller.signal,

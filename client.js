@@ -11,6 +11,8 @@ window.__ModuleLoader__.load({
       '/directory/pick',
       '/run/start',
       '/run/stop',
+      '/halt/resume',
+      '/halt/open',
       '/profiles/material/build',
       '/profiles/material/save',
       '/profiles/material/delete',
@@ -93,6 +95,8 @@ window.__ModuleLoader__.load({
       rejected: '已拒绝',
       skipped_language: '语言不符',
       skipped_aspect: '画幅不符',
+      skipped_duration: '时长超限',
+      skipped_recency: '天数超限',
       duplicate: '重复',
     };
     const HISTORY_SOURCE_LABELS = { build: '生成', edit: '编辑保存', restore: '恢复前留档', import: '导入' };
@@ -190,6 +194,8 @@ window.__ModuleLoader__.load({
       maxResultsPerKeyword: 25,
       targetCount: 10,
       targetVideos: 20,
+      maxAdDays: 30,
+      maxDurationSec: 60,
       videoDistance: 6,
       textSimilarity: 0.85,
     });
@@ -225,6 +231,9 @@ window.__ModuleLoader__.load({
           },
         },
         search: {
+          platform: String(config.search?.platform === 'guangdada' ? 'socialpeta' : (config.search?.platform || 'tiktok')),
+          maxAdDays: numberInputValue(config.search?.maxAdDays ?? 30),
+          maxDurationSec: numberInputValue(config.search?.maxDurationSec ?? 60),
           maxResultsPerKeyword: numberInputValue(config.search?.maxResultsPerKeyword ?? ''),
           tokenBudget: numberInputValue(config.search?.tokenBudget ?? ''),
           dailyTokenBudget: numberInputValue(config.search?.dailyTokenBudget ?? ''),
@@ -572,6 +581,9 @@ window.__ModuleLoader__.load({
       async function saveSearch() {
         const patch = {
           search: {
+            platform: draft.search.platform || 'tiktok',
+            maxAdDays: numberInputValue(draft.search.maxAdDays),
+            maxDurationSec: numberInputValue(draft.search.maxDurationSec),
             maxResultsPerKeyword: numberInputValue(draft.search.maxResultsPerKeyword),
             tokenBudget: numberInputValue(draft.search.tokenBudget),
             dailyTokenBudget: numberInputValue(draft.search.dailyTokenBudget),
@@ -711,6 +723,9 @@ window.__ModuleLoader__.load({
       async function startRun() {
         if (!(await saveSearch())) return;
         await perform('startRun', () => api.request('/run/start', {
+          platform: draft.search.platform || 'tiktok',
+          maxAdDays: numberInputValue(draft.search.maxAdDays),
+          maxDurationSec: numberInputValue(draft.search.maxDurationSec),
           seeds: seeds.split(/[\n,，;；]+/).map((item) => item.trim()).filter(Boolean),
           targetCount: numberOrDefault(draft.search.targetCount, INPUT_DEFAULTS.targetCount),
           queryLanguage: draft.search.queryLanguage,
@@ -1213,6 +1228,7 @@ window.__ModuleLoader__.load({
       const dailyExhausted = dailyBudget?.exhausted === true;
       const aix = state?.download?.aix || null;
       const retryState = state?.retry || null;
+      const haltState = state?.halt || null;
 
       // 采集进度：后端每处理完一条候选就回报实时 found/target，每跑完一个关键词再刷新一次；运行中每 3 秒主动拉一次 /state。
       const runProgress = runState?.progress || null;
@@ -1291,6 +1307,8 @@ window.__ModuleLoader__.load({
           rejected: ['#fdeaea', '#a11b1b'],
           skipped_language: ['#f3e9ff', '#6b2fb3'],
           skipped_aspect: ['#fdeef3', '#a3285c'],
+          skipped_duration: ['#fff4e5', '#b45309'],
+          skipped_recency: ['#eef6ff', '#1d4ed8'],
           duplicate: ['#eef2f7', '#3c4a5c'],
         };
         const [background, color] = palette[status] || ['#f0f0f0', '#555'];
@@ -1527,12 +1545,58 @@ window.__ModuleLoader__.load({
           h('div', { style: row },
             h('button', { type: 'button', style: primaryStyle, disabled: busyAny || runState.running || dailyExhausted, onClick: () => void startRun() }, busy === 'startRun' ? '启动中…' : '开始采集'),
             h('div', { style: { width: 150 } }, field('本次采集数量', draft.search.targetVideos, (value) => setDraft((old) => patchAt(old, ['search', 'targetVideos'], numberInputValue(value))), { type: 'number', min: 1, max: 200, placeholder: 'max：200' }))),
+          (haltState || ['CAPTCHA_REQUIRED', 'LOGIN_REQUIRED'].includes(runState?.error?.code)) && h('div', {
+            role: 'alert',
+            style: {
+              ...card,
+              ...column,
+              gap: 8,
+              borderColor: 'var(--dsw-alias-label-danger, #c00)',
+              borderLeft: '4px solid var(--dsw-alias-label-danger, #c00)',
+            },
+          },
+            h('strong', { style: { fontSize: 13, color: 'var(--dsw-alias-label-danger, #c00)' } },
+              `${(haltState?.reason || runState?.error?.code) === 'LOGIN_REQUIRED' ? '需要登录平台账号' : '安全验证挂起'}${haltState?.at ? `（${formatHistoryAt(haltState.at)}）` : ''}`),
+            note((haltState?.reason || runState?.error?.code) === 'LOGIN_REQUIRED'
+              ? '广大大国际版 (socialpeta.com) 尚未登录或会话已过期。请点击下方「打开专用 Edge 登录 / 验证」在专用窗口中手动登录一次（专用 profile 将持久保留登录态），完成后点击「已完成登录/验证，解除挂起」或直接点「开始采集」。'
+              : '平台触发了人机安全验证。请点击下方「打开专用 Edge 登录 / 验证」在 Edge 窗口中手动完成滑块/拼图验证，完成后点击「已完成登录/验证，解除挂起」（或直接重新点「开始采集」）。'),
+            h('div', { style: row },
+              h('button', {
+                type: 'button',
+                style: buttonStyle,
+                disabled: busyAny || runState.running,
+                onClick: () => void perform('haltOpen', () => api.request('/halt/open', {
+                  keyword: haltState?.query || '',
+                  platform: haltState?.platform || draft.search.platform || 'tiktok',
+                }, { timeoutMs: 60_000 }), '已打开专用 Edge 浏览器，请完成登录或验证后继续采集。'),
+              }, busy === 'haltOpen' ? '打开中…' : '打开专用 Edge 登录 / 验证'),
+              h('button', {
+                type: 'button',
+                style: primaryStyle,
+                disabled: busyAny || runState.running,
+                onClick: () => void perform('haltResume', () => api.request('/halt/resume', {}, { timeoutMs: 25_000 }), '已解除挂起状态，现在可以点击「开始采集」。'),
+              }, busy === 'haltResume' ? '检查中…' : '已完成登录/验证，解除挂起'))),
           runState.running || progressTarget > 0
             ? note(progressTarget > 0
               ? `已成功采集 ${progressFound} / ${progressTarget} 个视频${progressTotal > 0 ? ` · 关键词 ${progressIndex}/${progressTotal}` : ''}${runState.running && progressCurrentTotal > 0 ? ` · 当前关键词已处理 ${progressCurrentIndex}/${progressCurrentTotal} 条` : ''}${runState.running ? ' · 采集中' : ' · 上次采集'}`
               : '采集任务已启动，正在扩展关键词，进度稍后出现…')
             : note('开始采集会先自动保存当前搜索设置，再按下方种子词与画像启动；只改设置时用下方的「保存」。'),
           section('搜索任务',
+            h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 10 } },
+              select('采集平台', draft.search.platform || 'tiktok', [
+                ['tiktok', 'TikTok 自然流 / 热门素材'],
+                ['socialpeta', '广大大国际版 (socialpeta.com)'],
+              ], (value) => setDraft((old) => patchAt(old, ['search', 'platform'], value))),
+              field('素材天数上限（≤ N 天）', draft.search.maxAdDays, (value) => setDraft((old) => patchAt(old, ['search', 'maxAdDays'], numberInputValue(value))), { type: 'number', min: 0, max: 3650, placeholder: '默认 30' }),
+              field('视频时长上限（< N 秒）', draft.search.maxDurationSec, (value) => setDraft((old) => patchAt(old, ['search', 'maxDurationSec'], numberInputValue(value))), { type: 'number', min: 0, max: 600, placeholder: '默认 60' })),
+            draft.search.platform === 'socialpeta' && h('div', { style: row },
+              h('button', {
+                type: 'button',
+                style: buttonStyle,
+                disabled: busyAny || runState.running,
+                onClick: () => void perform('openSp', () => api.request('/halt/open', { platform: 'socialpeta' }, { timeoutMs: 60_000 }), '已在专用 Edge 打开广大大国际版 (socialpeta.com)。'),
+              }, busy === 'openSp' ? '打开中…' : '打开广大大专用浏览器（首次登录 / 检查会话）'),
+              note('广大大国际版自动强制筛选：仅视频 + 9:16 竖屏 + 近 ≤30 天 + 时长 <60s，下载无水印 CDN 原片并按下方画像打分。')),
             area('目标种子词，每行一个', seeds, setSeeds, 4),
             area('排除词，每行一个（可选）', exclude, setExclude, 2),
             h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 10 } },

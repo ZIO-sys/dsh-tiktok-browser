@@ -36,6 +36,22 @@ export function findFfmpeg({ env = process.env } = {}) {
       .reverse();
     if (found.length) return found[0];
   }
+
+  // 兼容 WorkBuddy 内置 Python 环境及 PATH 中的 ffmpeg
+  const wbBinDir = join(homedir(), '.workbuddy', 'binaries', 'python', 'envs', 'default', 'Lib', 'site-packages', 'imageio_ffmpeg', 'binaries');
+  const wbFound = listDir(wbBinDir)
+    .filter((entry) => entry.isFile() && /^ffmpeg.*\.exe$/i.test(entry.name))
+    .map((entry) => join(wbBinDir, entry.name))
+    .sort()
+    .reverse();
+  if (wbFound.length) return wbFound[0];
+
+  const pathDirs = String(env.PATH || '').split(process.platform === 'win32' ? ';' : ':').filter(Boolean);
+  const exeName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  for (const dir of pathDirs) {
+    const candidate = join(dir.trim(), exeName);
+    if (existsSync(candidate)) return candidate;
+  }
   return null;
 }
 

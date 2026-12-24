@@ -275,10 +275,124 @@ export async function fetchVideoToFile(page, url, destFile, { referer, timeoutMs
   }
 }
 
+function isTikTokMediaOrReferer(url, referer) {
+  const ref = String(referer || '');
+  if (/tiktok\.com/i.test(ref)) return true;
+  if (ref && /socialpeta\.com|guangdada\.net|dataeye\.com/i.test(ref)) return false;
+  return /tiktok\.com|tiktokcdn|byteoversea|ibytedtos|muscdn|musical\.ly/i.test(String(url || ''));
+}
+
+async function fetchExternalCdnVideoToFile(page, url, destFile, tmp, { referer, timeoutMs = 120_000 } = {}) {
+  const effectiveReferer = referer || 'https://socialpeta.com/';
+  let originHeader = 'https://socialpeta.com';
+  try {
+    originHeader = new URL(effectiveReferer).origin;
+  } catch {}
+
+  // 优先走 Playwright 浏览器网络栈（继承代理与会话且不受页面 CORS 限制，也不切走当前标签页）
+  if (typeof page?.request?.get === 'function') {
+    try {
+      const response = await page.request.get(url, {
+        headers: { referer: effectiveReferer, origin: originHeader, accept: '*/*' },
+        timeout: timeoutMs,
+        failOnStatusCode: false,
+      });
+      const status = response.status();
+      if (status === 200 || status === 206) {
+        const buffer = await response.body();
+        if (buffer && buffer.length >= MIN_VIDEO_BYTES) {
+          writeFileSync(tmp, buffer);
+          renameSync(tmp, destFile);
+          return {
+            ok: true,
+            bytes: buffer.length,
+            contentType: response.headers()['content-type'] || null,
+            code: null,
+            message: null,
+          };
+        }
+        return {
+          ok: false,
+          bytes: buffer?.length || 0,
+          contentType: response.headers()['content-type'] || null,
+          code: 'DOWNLOAD_TOO_SMALL',
+          message: `下载内容只有 ${buffer?.length || 0} 字节，疑似错误页。`,
+        };
+      }
+      return {
+        ok: false,
+        bytes: 0,
+        contentType: response.headers()['content-type'] || null,
+        code: `DOWNLOAD_HTTP_${status}`,
+        message: `媒体地址返回 HTTP ${status}。`,
+      };
+    } catch (error) {
+      // page.request 失败时继续尝试 Node fetch 兜底
+      void error;
+    }
+  }
+
+  if (typeof globalThis.fetch === 'function') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await globalThis.fetch(url, {
+        headers: { referer: effectiveReferer, accept: '*/*' },
+        signal: controller.signal,
+      });
+      if (res.status !== 200 && res.status !== 206) {
+        return {
+          ok: false,
+          bytes: 0,
+          contentType: res.headers.get('content-type'),
+          code: `DOWNLOAD_HTTP_${res.status}`,
+          message: `媒体地址返回 HTTP ${res.status}。`,
+        };
+      }
+      const buffer = Buffer.from(await res.arrayBuffer());
+      if (buffer.length < MIN_VIDEO_BYTES) {
+        return {
+          ok: false,
+          bytes: buffer.length,
+          contentType: res.headers.get('content-type'),
+          code: 'DOWNLOAD_TOO_SMALL',
+          message: `下载内容只有 ${buffer.length} 字节，疑似错误页。`,
+        };
+      }
+      writeFileSync(tmp, buffer);
+      renameSync(tmp, destFile);
+      return {
+        ok: true,
+        bytes: buffer.length,
+        contentType: res.headers.get('content-type'),
+        code: null,
+        message: null,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        bytes: 0,
+        contentType: null,
+        code: 'DOWNLOAD_FAILED',
+        message: sanitizeDownloadMessage(error?.message || String(error)),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { ok: false, bytes: 0, contentType: null, code: 'DOWNLOAD_FAILED', message: '无可用的外部 CDN 下载通道。' };
+}
+
 async function fetchVideoToFileInner(page, url, destFile, tmp, { referer, timeoutMs = 120_000 } = {}) {
   if (!url) return { ok: false, bytes: 0, contentType: null, code: 'NO_MEDIA_URL', message: '没有可用的媒体地址。' };
 
   mkdirSync(join(destFile, '..'), { recursive: true });
+
+  // 非 TikTok 平台（如广大大 SocialPeta / ADX）的云端 CDN mp4 直链直接走浏览器 request 或 Node fetch，不强制切去 tiktok.com。
+  if (!isTikTokMediaOrReferer(url, referer)) {
+    return fetchExternalCdnVideoToFile(page, url, destFile, tmp, { referer, timeoutMs });
+  }
 
   // 页面内 fetch 必须发生在 tiktok.com 源上，否则 CORS 不允许读取响应体。
   try {

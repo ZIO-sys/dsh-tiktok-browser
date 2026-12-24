@@ -37,9 +37,10 @@ export function nextDelay(attempt, { base = RETRY_DEFAULTS.base, max = RETRY_DEF
   return Math.min(Number(max), value);
 }
 
-/** 模型错误码是否值得重试：429 与 5xx。 */
+/** 模型错误码是否值得重试：429、5xx，以及回复被截断/为空（MODEL_INCOMPLETE，重试可能完整返回）。 */
 export function isRetryableModelError(code) {
-  return /^MODEL_HTTP_(?:429|5\d\d)$/.test(String(code || ''));
+  const value = String(code || '');
+  return /^MODEL_HTTP_(?:429|5\d\d)$/.test(value) || value === 'MODEL_INCOMPLETE';
 }
 
 /** 下载错误是否值得重试：网络/超时类可重试，鉴权与人工接管类不重试。 */

@@ -53,13 +53,33 @@ export async function findPageByRole(context, role) {
 }
 
 /**
- * 复用已有归属页面；没有则新建并打标记。
+ * 复用已有归属页面；若刚拉起浏览器只有未标记的 about:blank 标签页则直接复用该页，避免残留空白页。
  */
 export async function ensurePage(context, role) {
   const existing = await findPageByRole(context, role);
-  if (existing && !existing.isClosed()) return existing;
+  if (existing && !existing.isClosed?.()) {
+    if (role === 'prepare' || role === 'search') {
+      await existing.bringToFront?.().catch(() => {});
+    }
+    return existing;
+  }
+  for (const candidate of context.pages()) {
+    if (candidate?.isClosed?.()) continue;
+    let url = '';
+    try { url = candidate.url?.() || ''; } catch {}
+    if (url === 'about:blank' && !(await readPageName(candidate))) {
+      await tagPage(candidate, role);
+      if (role === 'prepare' || role === 'search') {
+        await candidate.bringToFront?.().catch(() => {});
+      }
+      return candidate;
+    }
+  }
   const page = await context.newPage();
   await tagPage(page, role);
+  if (role === 'prepare' || role === 'search') {
+    await page.bringToFront?.().catch(() => {});
+  }
   return page;
 }
 

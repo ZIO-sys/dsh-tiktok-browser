@@ -1,7 +1,7 @@
 // browser-host.mjs — 专用 Edge 宿主：拉起持久化 profile、写控制文件、做焦点重置与错误分类。
 // M1 以内联方式被 core.mjs 调用；文件末尾保留 CLI 入口，M2 可切换为独立 node 子进程。
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,6 +65,211 @@ function writeBrowserState(controlDir, state) {
 
 function isPortFree(port) {
   return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+/** 通过调试端口的监听者反查真正的 Edge 进程（启动器进程常以 code 0 提前退出）。 */
+function findListeningPid(port) {
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync('netstat', ['-ano', '-p', 'tcp'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+      for (const line of out.split(/\r?\n/)) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length >= 5 && parts[0] === 'TCP' && parts[3] === 'LISTENING' && parts[1].endsWith(`:${port}`)) {
+          const pid = Number(parts[4]);
+          if (Number.isInteger(pid) && pid > 0) return pid;
+        }
+      }
+      return null;
+    }
+    const out = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 5000 });
+    const pid = Number(String(out).trim().split(/\s+/)[0]);
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 结束真正在运行浏览器的进程树（Windows 用 taskkill /T /F）。 */
+function terminateProcessTree(pid) {
+  try {
+    if (process.platform === 'win32') {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+    } else {
+      process.kill(pid, 'SIGTERM');
+    }
+  } catch {
+    // 进程可能已经退出，忽略。
+  }
+}
+
+function normalizePathForCompare(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .replace(/\//g, '\\')
+    .replace(/\\+$/, '')
+    .toLowerCase();
+}
+
+/**
+ * 枚举持有指定 --user-data-dir=<profile> 的 Edge 进程（仅匹配本插件专用 profile，绝不触碰用户个人 Edge）。
+ * 返回 [{ pid, port, proxyServer, commandLine }]。
+ */
+export function findProfileEdgeProcesses(profile) {
+  const target = normalizePathForCompare(profile);
+  if (!target) return [];
+  try {
+    if (process.platform === 'win32') {
+      const ps = [
+        "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" |",
+        'Select-Object ProcessId, ParentProcessId, CommandLine | ConvertTo-Json -Compress',
+      ].join(' ');
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 6000,
+      }).trim();
+      if (!out) return [];
+      const parsed = JSON.parse(out);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const matches = [];
+      for (const proc of list) {
+        const cmd = String(proc?.CommandLine || '');
+        if (!cmd || /--type=/i.test(cmd)) continue;
+        const uddMatch = /--user-data-dir=(?:"([^"]+)"|([^\s]+))/i.exec(cmd);
+        const udd = normalizePathForCompare(uddMatch ? (uddMatch[1] || uddMatch[2]) : '');
+        if (!udd || udd !== target) continue;
+        const portMatch = /--remote-debugging-port=(\d+)/i.exec(cmd);
+        const proxyMatch = /--proxy-server=(?:"([^"]+)"|([^\s]+))/i.exec(cmd);
+        matches.push({
+          pid: Number(proc.ProcessId) || null,
+          port: portMatch ? Number(portMatch[1]) : null,
+          proxyServer: proxyMatch ? (proxyMatch[1] || proxyMatch[2] || null) : null,
+          commandLine: cmd,
+        });
+      }
+      return matches;
+    }
+  } catch {
+    // PowerShell / WMI 不可用时退化为仅依赖 browser.json
+  }
+  return [];
+}
+
+function buildCdpClose({ browser, child = null, pid, controlDir, logger }) {
+  return async () => {
+    try {
+      await browser.close();
+    } catch (error) {
+      logger?.warn?.('[tiktok-browser] 关闭浏览器连接失败：', error?.message || error);
+    }
+    try {
+      if (child && child.exitCode === null && !child.killed) child.kill();
+    } catch (error) {
+      logger?.warn?.('[tiktok-browser] 结束 Edge 进程失败：', error?.message || error);
+    }
+    if (pid) {
+      try {
+        process.kill(pid, 0);
+        terminateProcessTree(pid);
+      } catch {
+        // 浏览器进程已经退出。
+      }
+    }
+    clearBrowserState(controlDir);
+  };
+}
+
+/**
+ * 若已有绑定同一专用 profile 的 Edge 正在运行且调试端口可用，直接通过 CDP 复用连接。
+ * 避免宿主/插件重载后换新端口二次 spawn 同 profile 的 msedge，导致只弹出 about:blank 并超时报 BROWSER_PROFILE_IN_USE。
+ */
+export async function tryAttachBrowserHost({
+  profile,
+  controlDir,
+  proxy = null,
+  chromiumImpl = chromium,
+  logger = console,
+} = {}) {
+  if (!profile || !controlDir) return null;
+  const wantedProxy = String(proxy?.server || proxy?.proxyServer || '').trim();
+  const state = readBrowserState(controlDir);
+  const profileProcs = findProfileEdgeProcesses(profile);
+
+  const candidates = [];
+  if (state?.port && (!state.profile || normalizePathForCompare(state.profile) === normalizePathForCompare(profile))) {
+    candidates.push({ port: Number(state.port), pid: Number(state.pid) || null, proxyServer: state.proxyServer ?? null, fromState: true });
+  }
+  for (const proc of profileProcs) {
+    if (proc.port && !candidates.some((item) => item.port === proc.port)) {
+      candidates.push({ port: proc.port, pid: proc.pid, proxyServer: proc.proxyServer, fromState: false });
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (!isPortFree(candidate.port)) continue;
+    // 若调用方要求的代理与现有进程启动时的代理不一致（例如从无代理切换到本机兜底代理或手动代理），则不复用，交由后续清理并按新代理重启。
+    const candidateProxy = String(candidate.proxyServer || '').trim();
+    if (wantedProxy !== candidateProxy) {
+      continue;
+    }
+    const endpoint = `http://127.0.0.1:${candidate.port}`;
+    try {
+      const response = await fetch(`${endpoint}/json/version`, { signal: AbortSignal.timeout(2000) });
+      if (!response.ok) continue;
+      const version = await response.json();
+      const browser = await chromiumImpl.connectOverCDP(endpoint);
+      const context = browser.contexts()[0] || (await browser.newContext());
+      // 验证至少能拿到或创建一个可见页面（防止后台残留无窗口空壳 Edge）
+      if (context.pages().length === 0) {
+        const probePage = await context.newPage();
+        await probePage.goto('about:blank').catch(() => {});
+      }
+      const pid = findListeningPid(candidate.port) ?? candidate.pid ?? null;
+      writeBrowserState(controlDir, {
+        pid,
+        profile,
+        port: candidate.port,
+        proxyServer: candidate.proxyServer || wantedProxy || null,
+        ready: true,
+        mode: 'cdp',
+        reused: true,
+        browserVersion: version?.Browser || null,
+        startedAt: state?.startedAt || new Date().toISOString(),
+      });
+      return {
+        started: true,
+        reused: true,
+        pid,
+        port: candidate.port,
+        context,
+        browser,
+        close: buildCdpClose({ browser, pid, controlDir, logger }),
+        code: null,
+        message: null,
+      };
+    } catch {
+      // 该候选端口不可用，继续尝试或落到清理重启。
+    }
+  }
+  return null;
+}
+
+/** 清理占着专用 profile 但调试端口已失活/代理已变更的残留 Edge 进程，避免阻塞新实例启动。 */
+function cleanupStaleProfileProcesses(profile, controlDir) {
+  const stale = findProfileEdgeProcesses(profile);
+  for (const proc of stale) {
+    if (proc.pid) terminateProcessTree(proc.pid);
+  }
+  for (const lockName of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    try {
+      rmSync(join(profile, lockName), { force: true });
+    } catch {}
+  }
+  if (stale.length > 0 && controlDir) {
+    clearBrowserState(controlDir);
+  }
+  return stale.length;
 }
 
 /**
@@ -148,6 +353,11 @@ export async function runBrowserHost({
 
 /** 普通方式启动 Edge 并通过 CDP 接管（无自动化标记）。 */
 async function launchWithCdp({ installation, profile, controlDir, port, proxy, launchOptions, chromiumImpl, logger }) {
+  // 启动前先清理同专用 profile 下无可用调试端口的僵尸 Edge，防止新进程把请求转交后以 code 0 退出。
+  const cleaned = cleanupStaleProfileProcesses(profile, controlDir);
+  if (cleaned > 0) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
   mkdirSync(profile, { recursive: true });
   const args = [
     `--user-data-dir=${profile}`,
@@ -175,32 +385,28 @@ async function launchWithCdp({ installation, profile, controlDir, port, proxy, l
   });
 
   const endpoint = `http://127.0.0.1:${port}`;
-  const version = await waitForDevtools(endpoint, 25000, () => spawnError || exitInfo);
+  // Edge 启动器进程在拉起真正的浏览器进程后常以 code 0 退出，这并不代表启动失败：
+  // 只有 spawn 错误或非零退出码才立即判失败，code 0 时继续等调试端口就绪。
+  const version = await waitForDevtools(endpoint, 25000, () => {
+    if (spawnError) return spawnError;
+    if (exitInfo && (exitInfo.code !== 0 || exitInfo.signal)) return exitInfo;
+    return null;
+  });
+  child.unref?.();
   const browser = await chromiumImpl.connectOverCDP(endpoint);
   const context = browser.contexts()[0] || (await browser.newContext());
-  const pid = child.pid ?? null;
+  const pid = findListeningPid(port) ?? child.pid ?? null;
   writeBrowserState(controlDir, {
     pid,
     profile,
     port,
+    proxyServer: proxyServer || null,
     ready: true,
     mode: 'cdp',
     browserVersion: version?.Browser || null,
     startedAt: new Date().toISOString(),
   });
-  const close = async () => {
-    try {
-      await browser.close();
-    } catch (error) {
-      logger?.warn?.('[tiktok-browser] 关闭浏览器连接失败：', error?.message || error);
-    }
-    try {
-      if (child.exitCode === null && !child.killed) child.kill();
-    } catch (error) {
-      logger?.warn?.('[tiktok-browser] 结束 Edge 进程失败：', error?.message || error);
-    }
-    clearBrowserState(controlDir);
-  };
+  const close = buildCdpClose({ browser, child, pid, controlDir, logger });
   return { started: true, pid, port, context, browser, close, code: null, message: null };
 }
 
@@ -209,7 +415,7 @@ async function waitForDevtools(endpoint, timeoutMs, checkFailure) {
   while (Date.now() - startedAt < timeoutMs) {
     const failure = checkFailure();
     if (failure) {
-      const detail = failure.message ? failure.message : `exit code=${failure.code}`;
+      const detail = failure.message ? failure.message : failure.code != null ? `exit code=${failure.code}` : `signal=${failure.signal}`;
       throw new Error(`Edge 启动失败：${detail}`);
     }
     try {

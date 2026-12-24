@@ -103,12 +103,21 @@ export async function detectSystemProxy({ force = false } = {}) {
   ]);
   const enabled = parseDword(enableRaw) === 1;
   const pacUrl = pacRaw ? String(pacRaw).trim() || null : null;
-  let server = parseProxyServer(serverRaw);
-  if (!enabled) server = null;
-  const value = { supported: true, enabled, server: server || null, pacUrl, source: 'registry:HKCU/Internet Settings' };
+  const configuredServer = parseProxyServer(serverRaw) || null;
+  const server = enabled ? configuredServer : null;
+  const value = {
+    supported: true,
+    enabled,
+    server,
+    configuredServer,
+    pacUrl,
+    source: 'registry:HKCU/Internet Settings',
+  };
   cache = { at: Date.now(), value };
   return value;
 }
+
+let directHttpsCache = { at: 0, value: null };
 
 /**
  * 直连探测 TikTok 可达性（用于系统代理未启用时的诊断提示）。
@@ -131,4 +140,158 @@ export function probeDirectTiktok({ target = 'www.tiktok.com', timeoutMs = 5_000
     socket.once('error', (error) => finish(false, error?.code || String(error)));
     socket.connect(443, target, () => finish(true));
   }));
+}
+
+/**
+ * HTTPS 级直连探测 TikTok（用于 Clash Verge / Mihomo / Sing-box 等 TUN 透明代理模式）：
+ * 必须完成真实 TLS 握手并拿到 200..499 HTTP 响应，避免 fake-IP 仅 TCP 握手成功造成假阳性。
+ * 注意：仅缓存成功结果（ok: true），失败不缓存，避免用户刚打开代理软件点重试仍命中旧失败缓存。
+ */
+export async function probeDirectTiktokHttps({
+  target = 'www.tiktok.com',
+  path = '/robots.txt',
+  timeoutMs = 20_000,
+  retries = 1,
+  force = false,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  if (!force && directHttpsCache.value?.ok && Date.now() - directHttpsCache.at < CACHE_TTL_MS) {
+    return directHttpsCache.value;
+  }
+  const started = Date.now();
+  if (typeof fetchImpl !== 'function') {
+    return { ok: false, target, latencyMs: 0, httpStatus: null, error: 'FETCH_UNAVAILABLE' };
+  }
+  const attempts = Math.max(1, Number(retries) + 1 || 1);
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const response = await fetchImpl(`https://${target}${path}`, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      try { await response.body?.cancel?.(); } catch {}
+      const latencyMs = Date.now() - started;
+      const status = Number(response.status) || 0;
+      const ok = status >= 200 && status < 500;
+      const value = {
+        ok,
+        target,
+        latencyMs,
+        httpStatus: status || null,
+        error: ok ? null : `HTTP_${status}`,
+      };
+      if (ok) {
+        directHttpsCache = { at: Date.now(), value };
+        return value;
+      }
+      lastError = value.error;
+    } catch (error) {
+      lastError = error?.code || error?.name || String(error?.message || error);
+    }
+    if (attempt + 1 < attempts) {
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+  }
+  return {
+    ok: false,
+    target,
+    latencyMs: Date.now() - started,
+    httpStatus: null,
+    error: lastError,
+  };
+}
+
+const COMMON_LOCAL_PROXY_SERVERS = [
+  '127.0.0.1:7897', // Clash Verge Rev 默认混合端口
+  '127.0.0.1:7890', // Clash / Mihomo 默认混合端口
+  '127.0.0.1:10809', // v2rayN 默认 HTTP 端口
+  '127.0.0.1:10808',
+  '127.0.0.1:7891',
+];
+
+async function isTcpEndpointOpen(host, port, timeoutMs = 300) {
+  const { default: net } = await import('node:net');
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const done = (open) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+    socket.connect(port, host, () => done(true));
+  });
+}
+
+function parseHostPort(server) {
+  const raw = String(server || '').trim();
+  if (!raw || /^socks/i.test(raw)) return null;
+  const normalized = /^[a-z]+:\/\//i.test(raw) ? raw : `http://${raw}`;
+  try {
+    const url = new URL(normalized);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+    if (!url.hostname || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    return {
+      server: `${url.hostname}:${port}`,
+      proxyUrl: `${url.protocol}//${url.hostname}:${port}`,
+      host: url.hostname,
+      port,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 当注册表系统代理开关未启用（ProxyEnable=0）且 TUN 未生效时，
+ * 自动探测注册表残留 ProxyServer（如 Clash Verge 的 127.0.0.1:7897）及常见本机代理端口是否在线且可连通 TikTok。
+ */
+export async function probeLocalProxyFallback({
+  detected = null,
+  check = null,
+  portTimeoutMs = 300,
+} = {}) {
+  if (typeof check !== 'function') return { ok: false, server: null, proxyUrl: null };
+  const rawCandidates = [
+    detected?.configuredServer,
+    ...COMMON_LOCAL_PROXY_SERVERS,
+  ].filter(Boolean);
+  const seen = new Set();
+  for (const item of rawCandidates) {
+    const parsed = parseHostPort(item);
+    if (!parsed || seen.has(parsed.proxyUrl)) continue;
+    seen.add(parsed.proxyUrl);
+    const listening = await isTcpEndpointOpen(parsed.host, parsed.port, portTimeoutMs);
+    if (!listening) continue;
+    const checked = await check({
+      proxy: {
+        configured: true,
+        valid: true,
+        server: parsed.server,
+        protocol: parsed.proxyUrl.startsWith('https://') ? 'https' : 'http',
+        host: parsed.host,
+        port: parsed.port,
+      },
+    }).catch(() => ({ ok: false }));
+    if (checked?.ok) {
+      return {
+        ok: true,
+        server: parsed.server,
+        proxyUrl: parsed.proxyUrl,
+        latencyMs: checked.latencyMs ?? null,
+        target: checked.target || 'www.tiktok.com',
+        httpStatus: checked.httpStatus ?? null,
+        fromRegistry: parsed.server === parseHostPort(detected?.configuredServer)?.server,
+      };
+    }
+  }
+  return { ok: false, server: null, proxyUrl: null };
 }

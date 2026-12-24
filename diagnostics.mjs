@@ -11,7 +11,7 @@ import { findPageByRole } from './browser-pages.mjs';
 import { readPageSignals } from './browser-launcher.mjs';
 import { checkProxy, resolveProxyConfig, PROXY_ERROR_CODES } from './proxy-check.mjs';
 import { discoverAixExtension } from './services/aix-adapter.mjs';
-import { detectSystemProxy, resolveProxyMode } from './services/system-proxy.mjs';
+import { detectSystemProxy, probeDirectTiktokHttps, probeLocalProxyFallback, resolveProxyMode } from './services/system-proxy.mjs';
 
 const MIN_NODE = [22, 13];
 const NODE_EXEC_ENV = 'TIKTOK_NODE_EXECUTABLE';
@@ -187,7 +187,7 @@ export function describeProxyConfig(proxy) {
   };
 }
 
-export function describeSystemProxyConfig(system) {
+export function describeSystemProxyConfig(system, direct = null, localFallback = null) {
   if (!system?.supported) {
     return {
       id: 'proxy-config',
@@ -218,13 +218,33 @@ export function describeSystemProxyConfig(system) {
       fix: null,
     };
   }
+  if (direct?.ok) {
+    return {
+      id: 'proxy-config',
+      label: '代理配置',
+      ok: true,
+      code: null,
+      detail: '跟随系统网络：TUN / 透明代理已生效',
+      fix: null,
+    };
+  }
+  if (localFallback?.ok) {
+    return {
+      id: 'proxy-config',
+      label: '代理配置',
+      ok: true,
+      code: null,
+      detail: `自动接管本机代理端口：${localFallback.server}`,
+      fix: null,
+    };
+  }
   return {
     id: 'proxy-config',
     label: '代理配置',
     ok: false,
     code: PROXY_ERROR_CODES.NOT_CONFIGURED,
     detail: '未检测到已启用的系统代理',
-    fix: '请在 Windows 设置里打开代理，或改用「手动」模式填写代理地址。',
+    fix: '请在代理软件中开启系统代理/TUN 模式，或改用「手动」模式填写代理地址。',
   };
 }
 
@@ -271,13 +291,21 @@ export async function runDiagnostics({
   probe = probeEdgeInstallation,
   readState = readBrowserState,
   systemProxyProbe = detectSystemProxy,
+  directProbe = systemProxyProbe === detectSystemProxy ? probeDirectTiktokHttps : null,
+  localFallbackProbe = systemProxyProbe === detectSystemProxy ? probeLocalProxyFallback : null,
 } = {}) {
   const mode = resolveProxyMode(config, env);
   const system = mode === 'system' ? await systemProxyProbe({ force: true }) : null;
+  const direct = mode === 'system' && system?.supported && !system?.enabled && !system?.pacUrl && typeof directProbe === 'function'
+    ? await directProbe({ force: true }).catch(() => ({ ok: false }))
+    : null;
+  const localFallback = mode === 'system' && system?.supported && !system?.enabled && !system?.pacUrl && !direct?.ok && typeof localFallbackProbe === 'function'
+    ? await localFallbackProbe({ detected: system, check: proxyCheck }).catch(() => ({ ok: false }))
+    : null;
   const proxy = mode === 'system' && system?.server
     ? resolveProxyConfig({ proxy: { server: system.server } }, {})
     : resolveProxyConfig(config, env);
-  const proxyConfigCheck = mode === 'system' ? describeSystemProxyConfig(system) : describeProxyConfig(proxy);
+  const proxyConfigCheck = mode === 'system' ? describeSystemProxyConfig(system, direct, localFallback) : describeProxyConfig(proxy);
   const state = paths?.browserControlDir ? readState(paths.browserControlDir) : null;
   const checks = [
     describeNode(env),
@@ -289,14 +317,18 @@ export async function runDiagnostics({
 
   const proxyConnectivity = mode === 'system' && system?.pacUrl && !system?.server
     ? { ok: true, note: '系统代理使用 PAC 脚本，连通性由浏览器处理。' }
-    : !proxyConfigCheck.ok
-      ? { ok: false, code: proxyConfigCheck.code, message: proxyConfigCheck.detail }
-      : await proxyCheck({ proxy }).catch((error) => ({
-        ok: false,
-        code: PROXY_ERROR_CODES.UNREACHABLE,
-        message: error?.message || '代理自检异常',
-        latencyMs: 0,
-      }));
+    : mode === 'system' && direct?.ok
+      ? { ok: true, note: `TUN/透明代理 → ${direct.target || 'www.tiktok.com'}（${direct.latencyMs}ms）` }
+      : mode === 'system' && localFallback?.ok
+        ? { ok: true, note: `${localFallback.server}（本机代理自动接管）→ ${localFallback.target || 'www.tiktok.com'}（${localFallback.latencyMs}ms）` }
+        : !proxyConfigCheck.ok
+        ? { ok: false, code: proxyConfigCheck.code, message: proxyConfigCheck.detail }
+        : await proxyCheck({ proxy }).catch((error) => ({
+          ok: false,
+          code: PROXY_ERROR_CODES.UNREACHABLE,
+          message: error?.message || '代理自检异常',
+          latencyMs: 0,
+        }));
   checks.push({
     id: 'proxy-connectivity',
     label: '代理连通 TikTok',

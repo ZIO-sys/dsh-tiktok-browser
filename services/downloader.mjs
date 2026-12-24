@@ -263,6 +263,9 @@ export function createDownloadManager({ config = {}, paths, env = process.env, g
   }
 
   async function download({ page, candidate, downloadsDir, keyword, preferNoWatermark = true, refresh = null, signal, channel = null }) {
+    if (candidate?.platform && candidate.platform !== 'tiktok') {
+      return pageDownload({ page, candidate, downloadsDir, keyword, preferNoWatermark, refresh });
+    }
     const selected = resolveDownloadChannel(config, env, channel);
     if (selected === 'page') {
       return pageDownload({ page, candidate, downloadsDir, keyword, preferNoWatermark, refresh });

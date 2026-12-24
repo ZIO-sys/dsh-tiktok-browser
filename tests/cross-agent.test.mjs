@@ -1,0 +1,471 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { PassThrough } from 'node:stream';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import {
+  parseDshProvidersPatch,
+  resolveStandaloneDshOpenAIRoute,
+} from '../services/standalone-dsh-models.mjs';
+import { createModelGateway } from '../services/model-gateway.mjs';
+import { listPlatforms, resolveReadyPlatform } from '../platforms/registry.mjs';
+import {
+  enrichSocialPetaListRequestBody,
+  evaluateSocialPetaPolicy,
+  normalizeSocialPetaItem,
+} from '../platforms/socialpeta.mjs';
+import { probeMp4Boxes } from '../collect/mp4-probe.mjs';
+import { createStore } from '../collect/store.mjs';
+import { runSearch } from '../collect/pipeline.mjs';
+import { createMcpServer, getMcpToolDefinitions } from '../mcp-server.mjs';
+import { parseCliArgs } from '../cli.mjs';
+import { startStandaloneWebServer } from '../web-server.mjs';
+import { BrowserController } from '../core.mjs';
+
+function makeBox(type, payload) {
+  const buf = Buffer.alloc(8 + payload.length);
+  buf.writeUInt32BE(buf.length, 0);
+  buf.write(type, 4, 4, 'ascii');
+  payload.copy(buf, 8);
+  return buf;
+}
+
+/** 构造最小合法 ISO-BMFF MP4 文件（体积 > 12KB，含 ftyp + moov(mvhd + trak(tkhd)) + mdat） */
+function buildSyntheticMp4({ width = 1080, height = 1920, durationSec = 20, rotate90 = false } = {}) {
+  const ftypPayload = Buffer.alloc(12);
+  ftypPayload.write('isom', 0, 4, 'ascii');
+  const ftyp = makeBox('ftyp', ftypPayload);
+
+  const mvhdPayload = Buffer.alloc(100);
+  mvhdPayload[0] = 0; // version 0
+  mvhdPayload.writeUInt32BE(1000, 12); // timescale = 1000
+  mvhdPayload.writeUInt32BE(Math.round(durationSec * 1000), 16);
+  const mvhd = makeBox('mvhd', mvhdPayload);
+
+  const tkhdPayload = Buffer.alloc(84);
+  tkhdPayload[0] = 0; // version 0
+  if (rotate90) {
+    // 90 deg rotation matrix: a=0, b=1, c=-1, d=0
+    tkhdPayload.writeInt32BE(0, 36);
+    tkhdPayload.writeInt32BE(0x00010000, 40);
+    tkhdPayload.writeInt32BE(-0x00010000, 48);
+    tkhdPayload.writeInt32BE(0, 52);
+  } else {
+    tkhdPayload.writeInt32BE(0x00010000, 36);
+    tkhdPayload.writeInt32BE(0x00010000, 52);
+  }
+  tkhdPayload.writeUInt32BE(Math.round(width * 65536), 76);
+  tkhdPayload.writeUInt32BE(Math.round(height * 65536), 80);
+  const tkhd = makeBox('tkhd', tkhdPayload);
+  const trak = makeBox('trak', tkhd);
+  const moov = makeBox('moov', Buffer.concat([mvhd, trak]));
+  const mdat = makeBox('mdat', Buffer.alloc(12 * 1024, 0x11));
+  return Buffer.concat([ftyp, moov, mdat]);
+}
+
+const SAMPLE_PATCH_YAML = `
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      local-gateway:
+        displayName: Local Gateway
+        api: openai-completions
+        baseURL: http://127.0.0.1:8001/v1
+        headers:
+          Authorization: Bearer wb-test-token
+        models:
+          - id: deepseek-v4-flash
+            name: DeepSeek-V4.1-Flash
+            input:
+              - text
+              - image
+      qwen-cloud:
+        displayName: qwen
+        apiKeyEnv: QWEN_API_KEY
+        api: openai-completions
+        baseURL: https://example.aliyuncs.com/compatible-mode/v1
+        models:
+          - id: qwen3.8-omni-flash
+            name: qwen3.8-omni-flash
+            input:
+              - text
+              - image
+`;
+
+test('standalone-dsh-models: 解析 cordis.patch.yml 与 .credentials.yaml 并在无 DSH 宿主时自动桥接 OpenAI 接口', async () => {
+  const providers = parseDshProvidersPatch(SAMPLE_PATCH_YAML, {
+    env: {},
+    credRefs: { QWEN_API_KEY: 'sk-test-aliyun-key' },
+  });
+  assert.equal(providers.size, 2);
+  assert.equal(providers.get('local-gateway').resolvedApiKey, 'wb-test-token');
+  assert.equal(providers.get('qwen-cloud').resolvedApiKey, 'sk-test-aliyun-key');
+  assert.deepEqual(providers.get('qwen-cloud').models[0].inputModalities, ['text', 'image']);
+
+  const fakeDshRoot = mkdtempSync(join(tmpdir(), 'dsh-standalone-test-'));
+  try {
+    mkdirSync(join(fakeDshRoot, 'profiles', 'desktop'), { recursive: true });
+    writeFileSync(join(fakeDshRoot, 'profiles', 'desktop', 'cordis.patch.yml'), SAMPLE_PATCH_YAML, 'utf8');
+    writeFileSync(
+      join(fakeDshRoot, '.credentials.yaml'),
+      'version: 1\nrefs:\n  QWEN_API_KEY: sk-test-from-creds\n',
+      'utf8',
+    );
+
+    const bridged = resolveStandaloneDshOpenAIRoute({
+      route: { source: 'dsh', provider: 'qwen-cloud', model: 'qwen3.8-omni-flash' },
+      dshRoot: fakeDshRoot,
+      env: {},
+    });
+    assert.ok(bridged);
+    assert.equal(bridged.source, 'openai-compatible');
+    assert.equal(bridged.baseUrl, 'https://example.aliyuncs.com/compatible-mode/v1');
+    assert.equal(bridged.apiKey, 'sk-test-from-creds');
+    assert.equal(bridged.model, 'qwen3.8-omni-flash');
+
+    let calledUrl = '';
+    let calledAuth = '';
+    const gateway = createModelGateway({
+      config: {
+        model: {
+          source: 'dsh',
+          provider: 'qwen-cloud',
+          textModel: 'qwen-cloud/qwen3.8-omni-flash',
+        },
+      },
+      dshRoot: fakeDshRoot,
+      llm: null,
+      env: {},
+      fetchImpl: async (url, init) => {
+        calledUrl = url;
+        calledAuth = init?.headers?.authorization || '';
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            choices: [{ message: { content: '{"keywords":["ar filter game"]}' } }],
+            usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 },
+          }),
+        };
+      },
+    });
+
+    assert.equal(gateway.describe('text').configured, true);
+    assert.equal(gateway.describe('text').credentialSource, 'dsh-standalone-bridge');
+
+    const reply = await gateway.chat({
+      kind: 'text',
+      messages: [{ role: 'user', content: 'expand' }],
+    });
+    assert.equal(reply.ok, true, reply.message);
+    assert.equal(calledUrl, 'https://example.aliyuncs.com/compatible-mode/v1/chat/completions');
+    assert.equal(calledAuth, 'Bearer sk-test-from-creds');
+  } finally {
+    rmSync(fakeDshRoot, { recursive: true, force: true });
+  }
+});
+
+test('platforms/registry: tiktok 与广大大国际版 socialpeta(别名 guangdada) 均已就绪，adx 规划中', () => {
+  const list = listPlatforms();
+  assert.ok(list.some((item) => item.id === 'tiktok' && item.ready === true));
+  assert.ok(list.some((item) => item.id === 'socialpeta' && item.ready === true && item.proxyPolicy === 'optional'));
+  assert.ok(list.some((item) => item.id === 'adx' && item.ready === false));
+
+  assert.equal(resolveReadyPlatform('tiktok').ok, true);
+  assert.equal(resolveReadyPlatform('socialpeta').ok, true);
+  assert.equal(resolveReadyPlatform('guangdada').ok, true);
+  assert.equal(resolveReadyPlatform('guangdada').platform.id, 'socialpeta');
+  assert.equal(resolveReadyPlatform('adx').code, 'PLATFORM_NOT_IMPLEMENTED');
+  assert.equal(resolveReadyPlatform('unknown-site').code, 'PLATFORM_UNKNOWN');
+});
+
+test('mp4-probe & socialpeta: MP4 二进制分辨率/旋转矩阵/时长解析及 <=30天 & <60s 筛选规则', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mp4-probe-test-'));
+  try {
+    const verticalFile = join(dir, 'v.mp4');
+    writeFileSync(verticalFile, buildSyntheticMp4({ width: 1080, height: 1920, durationSec: 23.4 }));
+    const meta1 = probeMp4Boxes(verticalFile);
+    assert.equal(meta1.width, 1080);
+    assert.equal(meta1.height, 1920);
+    assert.equal(meta1.duration, 23.4);
+
+    const rotatedFile = join(dir, 'rot.mp4');
+    writeFileSync(rotatedFile, buildSyntheticMp4({ width: 1920, height: 1080, durationSec: 18, rotate90: true }));
+    const meta2 = probeMp4Boxes(rotatedFile);
+    assert.equal(meta2.width, 1080);
+    assert.equal(meta2.height, 1920);
+
+    const nowMs = Date.UTC(2026, 11, 24, 4, 0, 0);
+    const enriched = enrichSocialPetaListRequestBody(
+      { keyword: 'ar game', page: 1 },
+      { maxDays: 30, maxDurationSec: 60, enforce9x16: true, nowMs },
+    );
+    assert.deepEqual(enriched.ads_type, ['2']);
+    assert.deepEqual(enriched.ads_format, ['9:16']);
+    assert.equal(enriched.video_duration_begin, '1');
+    assert.equal(enriched.video_duration_end, '59');
+    assert.equal(enriched.duration_end, '30');
+    assert.equal(enriched.seen_begin, Math.floor(nowMs / 1000) - 30 * 86_400);
+
+    const recentOk = normalizeSocialPetaItem({
+      ad_key: '9001',
+      ads_type: 2,
+      video_duration: 24,
+      days_count: 12,
+      first_seen: Math.floor(nowMs / 1000) - 10 * 86_400,
+      advertiser_name: 'Puzzle Studio',
+      title: 'AR Filter Mini Game',
+      resource_urls: [{ video_url: 'https://cdn.example.com/9001.mp4' }],
+    }, { query: 'AR game', nowMs });
+    assert.equal(recentOk.videoId, 'sp_9001');
+    assert.equal(evaluateSocialPetaPolicy(recentOk, { maxDays: 30, maxDurationSec: 60 }).ok, true);
+
+    const tooOld = normalizeSocialPetaItem({
+      ad_key: '9002',
+      ads_type: 2,
+      video_duration: 20,
+      days_count: 31,
+      first_seen: Math.floor(nowMs / 1000) - 35 * 86_400,
+      resource_urls: [{ video_url: 'https://cdn.example.com/9002.mp4' }],
+    }, { query: 'AR game', nowMs });
+    assert.equal(evaluateSocialPetaPolicy(tooOld, { maxDays: 30, maxDurationSec: 60 }).reasonCode, 'SKIPPED_RECENCY');
+
+    const tooLong = normalizeSocialPetaItem({
+      ad_key: '9003',
+      ads_type: 2,
+      video_duration: 60,
+      days_count: 5,
+      first_seen: Math.floor(nowMs / 1000) - 5 * 86_400,
+      resource_urls: [{ video_url: 'https://cdn.example.com/9003.mp4' }],
+    }, { query: 'AR game', nowMs });
+    assert.equal(evaluateSocialPetaPolicy(tooLong, { maxDays: 30, maxDurationSec: 60 }).reasonCode, 'SKIPPED_DURATION');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline + socialpeta: 端到端拦截列表 JSON、前置过滤 >30天/>=60s，下载后 MP4 探针复核真实 9:16 分辨率', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sp-pipeline-test-'));
+  const downloadsDir = join(root, 'downloads');
+  const stateDir = join(root, 'state');
+  const store = createStore({ stateDir });
+
+  const mp4Vertical = buildSyntheticMp4({ width: 1080, height: 1920, durationSec: 21 });
+  const mp4Landscape = buildSyntheticMp4({ width: 1920, height: 1080, durationSec: 19 });
+
+  const cdnServer = http.createServer((req, res) => {
+    if (req.url === '/ok-vertical.mp4') {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': mp4Vertical.length });
+      res.end(mp4Vertical);
+      return;
+    }
+    if (req.url === '/bad-landscape.mp4') {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': mp4Landscape.length });
+      res.end(mp4Landscape);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => cdnServer.listen(0, '127.0.0.1', resolve));
+  const port = cdnServer.address().port;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // 模拟 Playwright Page 在 goto 时触发 /napi/v1/creative/list 响应
+  const listeners = new Map();
+  let currentUrl = 'about:blank';
+  const fakeSearchPage = {
+    url: () => currentUrl,
+    isClosed: () => false,
+    bringToFront: async () => {},
+    route: async () => {},
+    unroute: async () => {},
+    on: (evt, fn) => { listeners.set(evt, fn); },
+    off: (evt) => { listeners.delete(evt); },
+    evaluate: async () => ({
+      url: currentUrl,
+      title: 'SocialPeta - Display Ads',
+      loginRequired: false,
+      verificationRequired: false,
+      quotaExhausted: false,
+      blocked: false,
+    }),
+    goto: async (targetUrl) => {
+      currentUrl = targetUrl;
+      const onResp = listeners.get('response');
+      if (onResp) {
+        await onResp({
+          url: () => 'https://socialpeta.com/napi/v1/creative/list',
+          json: async () => ({
+            id: 'SUCCESS',
+            data: [
+              // 1) 合格：5天内、21s，列表不含像素宽高，下载后由 MP4 探针实测 1080x1920 通过
+              {
+                ad_key: 'good_9x16',
+                ads_type: 2,
+                video_duration: 21,
+                days_count: 5,
+                first_seen: nowSec - 5 * 86_400,
+                advertiser_name: 'AR Fun Games',
+                title: 'Face tracking AR mini game',
+                resource_urls: [{ video_url: `http://127.0.0.1:${port}/ok-vertical.mp4` }],
+              },
+              // 2) 时长 62s >= 60s -> 下载前直接拦截 skipped_duration
+              {
+                ad_key: 'bad_62s',
+                ads_type: 2,
+                video_duration: 62,
+                days_count: 4,
+                first_seen: nowSec - 4 * 86_400,
+                resource_urls: [{ video_url: `http://127.0.0.1:${port}/bad-62s.mp4` }],
+              },
+              // 3) 投放 40 天 > 30 天 -> 下载前直接拦截 skipped_recency
+              {
+                ad_key: 'bad_40d',
+                ads_type: 2,
+                video_duration: 18,
+                days_count: 40,
+                first_seen: nowSec - 40 * 86_400,
+                resource_urls: [{ video_url: `http://127.0.0.1:${port}/bad-40d.mp4` }],
+              },
+              // 4) 列表未报宽高但实际 MP4 是 1920x1080 横屏 -> 下载后被 MP4 探针拦截并清理原文件
+              {
+                ad_key: 'bad_16x9_mp4',
+                ads_type: 2,
+                video_duration: 19,
+                days_count: 3,
+                first_seen: nowSec - 3 * 86_400,
+                resource_urls: [{ video_url: `http://127.0.0.1:${port}/bad-landscape.mp4` }],
+              },
+            ],
+          }),
+        });
+      }
+    },
+  };
+
+  try {
+    const summary = await runSearch({
+      searchPage: fakeSearchPage,
+      getPage: async () => fakeSearchPage,
+      store,
+      config: { collect: { minDelayMs: 1, maxDelayMs: 2 } },
+      query: 'AR game filter',
+      limit: 10,
+      platform: 'socialpeta',
+      maxAdDays: 30,
+      maxDurationSec: 60,
+      download: true,
+      downloadsDir,
+      judge: false,
+    });
+
+    assert.equal(summary.ok, true, summary.message);
+    assert.equal(summary.platform, 'socialpeta');
+    assert.equal(summary.found, 4);
+    assert.equal(summary.skippedDuration, 1);
+    assert.equal(summary.skippedRecency, 1);
+    assert.equal(summary.skippedAspect, 1);
+    assert.equal(summary.downloaded, 1);
+    assert.equal(summary.succeeded, 1);
+
+    const saved = store.loadCandidates();
+    const good = saved.get('sp_good_9x16');
+    assert.equal(good.status, 'archived');
+    assert.equal(good.video.width, 1080);
+    assert.equal(good.video.height, 1920);
+    assert.equal(existsSync(good.archive.file), true);
+
+    const badLandscape = saved.get('sp_bad_16x9_mp4');
+    assert.equal(badLandscape.status, 'skipped_aspect');
+    assert.equal(badLandscape.archive, null);
+  } finally {
+    await new Promise((resolve) => cdnServer.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('mcp-server: 支持换行分隔 JSON-RPC 2.0 与 Content-Length 双协议帧', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'tiktok-mcp-test-'));
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const controller = new BrowserController({ env: { TIKTOK_BROWSER_HOME: home } });
+  const server = createMcpServer({ controller, input, output, env: { TIKTOK_BROWSER_HOME: home } });
+  server.start();
+
+  const received = [];
+  output.on('data', (chunk) => {
+    received.push(chunk.toString('utf8'));
+  });
+
+  try {
+    const tools = getMcpToolDefinitions();
+    assert.ok(tools.some((t) => t.name === 'tiktok_expand_and_collect'));
+    assert.ok(tools.some((t) => t.name === 'tiktok_platforms'));
+    assert.ok(tools.some((t) => t.name === 'tiktok_web_panel'));
+
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'tiktok_platforms', arguments: {} } })}\n`);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const lines = received.join('').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.equal(lines[0].id, 1);
+    assert.equal(lines[0].result.protocolVersion, '2025-03-26');
+    assert.equal(lines[0].result.serverInfo.name, 'ad-creative-collector');
+
+    assert.equal(lines[1].id, 2);
+    assert.equal(lines[1].result.isError, false);
+    const platformData = JSON.parse(lines[1].result.content[0].text);
+    assert.equal(platformData.ok, true);
+    assert.ok(platformData.platforms.some((p) => p.id === 'socialpeta' && p.ready === true));
+
+    received.length = 0;
+    const pingBody = JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'ping' });
+    input.write(`Content-Length: ${Buffer.byteLength(pingBody, 'utf8')}\r\n\r\n${pingBody}`);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const rawReply = received.join('');
+    assert.match(rawReply, /^Content-Length:\s*\d+\r\n\r\n/);
+    const jsonPart = rawReply.split('\r\n\r\n')[1];
+    assert.equal(JSON.parse(jsonPart).id, 99);
+  } finally {
+    await server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('web-server & cli: 独立本地 Web 控制台提供 HTML、client.js 与 /api/tiktok-browser/state', async () => {
+  const parsed = parseCliArgs(['run', '--platform', 'socialpeta', '--seeds', 'AR filter,game', '--targetVideos', '10', '--download=false']);
+  assert.deepEqual(parsed.positionals, ['run']);
+  assert.equal(parsed.flags.platform, 'socialpeta');
+  assert.equal(parsed.flags.seeds, 'AR filter,game');
+  assert.equal(parsed.flags.targetVideos, 10);
+  assert.equal(parsed.flags.download, false);
+
+  const home = mkdtempSync(join(tmpdir(), 'tiktok-web-test-'));
+  let panel = null;
+  try {
+    panel = await startStandaloneWebServer({
+      port: 19380,
+      openBrowser: false,
+      env: { TIKTOK_BROWSER_HOME: home },
+    });
+    const htmlRes = await fetch(`${panel.url}/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    assert.match(htmlText, /广告素材采集控制台/);
+
+    const stateRes = await fetch(`${panel.url}/api/tiktok-browser/state`);
+    assert.equal(stateRes.status, 200);
+    const stateJson = await stateRes.json();
+    assert.equal(typeof stateJson.token, 'string');
+    assert.ok(Array.isArray(stateJson.profiles));
+  } finally {
+    await panel?.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

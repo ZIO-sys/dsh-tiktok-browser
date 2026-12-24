@@ -34,6 +34,7 @@ export async function expandKeywords({
   queryLanguage = 'en',
   contentLanguage = 'en',
   exclude = [],
+  platform = 'tiktok',
   gateway,
   budget = null,
   signal,
@@ -54,8 +55,11 @@ export async function expandKeywords({
   const languageHint = queryLanguage === targetLanguage
     ? `搜索词使用 ${queryLanguage}，目标视频语言为 ${targetLanguage}`
     : `搜索词使用 ${queryLanguage}，同时补充 ${targetLanguage} 本地表达，目标视频语言为 ${targetLanguage}`;
+  const platformLabel = /socialpeta|guangdada/i.test(String(platform || ''))
+    ? '海外广告买量情报平台（SocialPeta / 广大大）'
+    : 'TikTok 广告素材';
   const prompt = [
-    '你是 TikTok 广告素材关键词扩展助手。只生成用于公开搜索的短关键词，不生成账号、私信或规避审核内容。',
+    `你是 ${platformLabel}关键词扩展助手。只生成用于公开搜索的短关键词，不生成账号、私信或规避审核内容。`,
     `种子词：${seedList.join(' | ')}`,
     `需要 ${count} 个新搜索词。${languageHint}。`,
     exclude.length ? `排除：${exclude.join(' | ')}` : '',
@@ -66,10 +70,12 @@ export async function expandKeywords({
   const result = await gateway.chat({
     kind: 'text',
     messages: [{ role: 'user', content: prompt }],
-    maxTokens: 700,
+    // 推理型模型会先消耗思考 token；700 的预算会被思考吃光导致空回复（MODEL_INCOMPLETE）。
+    maxTokens: 4000,
     temperature: 0.4,
     budget,
     operation: 'keyword_expand',
+    retry: { attempts: 2, base: 1000, max: 8000, jitter: 0.2 },
     signal,
   });
   if (!result.ok) return { ok: false, code: result.code, message: result.message, budget };

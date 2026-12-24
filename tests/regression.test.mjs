@@ -5,10 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { dispatchSettings } from '../native-settings-transport.mjs';
+import { CAPTCHA_TEXT_PATTERN, CAPTCHA_TITLE_PATTERN } from '../browser-launcher.mjs';
+import { ensurePage } from '../browser-pages.mjs';
+import { createStore } from '../collect/store.mjs';
 import { runDiagnostics } from '../diagnostics.mjs';
 import { createSettingsService } from '../services/settings-service.mjs';
 import { createModelGateway, resolveModelRoute } from '../services/model-gateway.mjs';
-import { parseProxyServer, resolveProxyMode } from '../services/system-proxy.mjs';
+import { parseProxyServer, probeDirectTiktokHttps, probeLocalProxyFallback, resolveProxyMode } from '../services/system-proxy.mjs';
 
 const NO_PROXY_ENV = Object.freeze({});
 
@@ -180,11 +183,130 @@ test('自检识别固定系统代理和 PAC，不再误报手动地址为空', a
   });
   assert.equal(pac.checks.find((item) => item.id === 'proxy-config').ok, true);
   assert.match(pac.checks.find((item) => item.id === 'proxy-connectivity').detail, /PAC/);
+
+  const tun = await runDiagnostics({
+    ...common,
+    config: { proxy: { mode: 'system' } },
+    systemProxyProbe: async () => ({ supported: true, enabled: false, server: null, pacUrl: null }),
+    directProbe: async () => ({ ok: true, target: 'www.tiktok.com', latencyMs: 55, httpStatus: 200 }),
+    proxyCheck: async () => { throw new Error('TUN 直连可达时不应走手动 HTTP 代理探测'); },
+  });
+  assert.equal(tun.checks.find((item) => item.id === 'proxy-config').ok, true);
+  assert.match(tun.checks.find((item) => item.id === 'proxy-connectivity').detail, /TUN/);
+
+  const localFallback = await runDiagnostics({
+    ...common,
+    config: { proxy: { mode: 'system' } },
+    systemProxyProbe: async () => ({ supported: true, enabled: false, server: null, configuredServer: '127.0.0.1:7897', pacUrl: null }),
+    directProbe: async () => ({ ok: false, error: 'ETIMEDOUT' }),
+    localFallbackProbe: async ({ detected }) => {
+      assert.equal(detected.configuredServer, '127.0.0.1:7897');
+      return { ok: true, server: '127.0.0.1:7897', proxyUrl: 'http://127.0.0.1:7897', latencyMs: 42, target: 'www.tiktok.com', httpStatus: 200 };
+    },
+  });
+  assert.equal(localFallback.checks.find((item) => item.id === 'proxy-config').ok, true);
+  assert.match(localFallback.checks.find((item) => item.id === 'proxy-connectivity').detail, /127\.0\.0\.1:7897/);
 });
 
-test('发布包包含系统代理模块且版本为 v0.2.9', async () => {
+test('probeDirectTiktokHttps 瞬时失败自动重试且不缓存失败结果', async () => {
+  let count = 0;
+  const failOnce = await probeDirectTiktokHttps({
+    force: true,
+    retries: 0,
+    fetchImpl: async () => {
+      count += 1;
+      throw new Error('network_down');
+    },
+  });
+  assert.equal(failOnce.ok, false);
+  assert.equal(count, 1);
+
+  // 未传 force: true 时也不应返回刚才的失败缓存，且支持瞬时失败后第二次成功
+  let attempts = 0;
+  const recovered = await probeDirectTiktokHttps({
+    force: false,
+    retries: 1,
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('first_timeout');
+      return { status: 200, body: { cancel: async () => {} } };
+    },
+  });
+  assert.equal(recovered.ok, true);
+  assert.equal(attempts, 2);
+});
+
+test('ensurePage 优先复用未标记的 about:blank 标签页，避免残留空白页', async () => {
+  let created = 0;
+  let blankName = '';
+  let fronted = 0;
+  const blankPage = {
+    isClosed: () => false,
+    url: () => 'about:blank',
+    bringToFront: async () => { fronted += 1; },
+    evaluate: async (fn, arg) => {
+      if (arg !== undefined) { blankName = arg; return arg; }
+      return blankName;
+    },
+  };
+  const context = {
+    pages: () => [blankPage],
+    newPage: async () => { created += 1; return blankPage; },
+  };
+  const picked = await ensurePage(context, 'search');
+  assert.equal(picked, blankPage);
+  assert.equal(created, 0);
+  assert.equal(blankName, 'deepseek-tiktok-search');
+  assert.equal(fronted, 1);
+});
+
+test('验证码文本规则精准匹配真实挑战提示，不误伤含 verify 的普通作品文案', () => {
+  // 普通英文视频文案/评论不应误判为验证码
+  assert.equal(CAPTCHA_TEXT_PATTERN.test('Can someone verify this hotel before booking? #travel'), false);
+  assert.equal(CAPTCHA_TEXT_PATTERN.test('Age verification AR filter game challenge'), false);
+  assert.equal(CAPTCHA_TITLE_PATTERN.test('Verify your IQ with this filter | TikTok'), false);
+
+  // 真实中英文 TikTok 验证码挑战提示必须命中（含无空格中文句子）
+  assert.equal(CAPTCHA_TEXT_PATTERN.test('Verify to continue'), true);
+  assert.equal(CAPTCHA_TEXT_PATTERN.test('Drag the slider to fit the puzzle'), true);
+  assert.equal(CAPTCHA_TEXT_PATTERN.test('请拖动滑块完成安全验证'), true);
+  assert.equal(CAPTCHA_TITLE_PATTERN.test('Verify to continue'), true);
+  assert.equal(CAPTCHA_TITLE_PATTERN.test('安全验证'), true);
+});
+
+test('store.clearHalt 彻底移除 halt.json 且挂起恢复路由已加入设置传输白名单', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tiktok-browser-halt-'));
+  try {
+    const store = createStore({ stateDir: join(root, 'state'), controlDir: join(root, 'control') });
+    store.writeHalt({ reason: 'CAPTCHA_REQUIRED', query: 'AR game filter' });
+    assert.equal(existsSync(join(root, 'control', 'halt.json')), true);
+    assert.equal(store.readHalt()?.reason, 'CAPTCHA_REQUIRED');
+
+    store.clearHalt();
+    assert.equal(existsSync(join(root, 'control', 'halt.json')), false);
+    assert.equal(store.readHalt(), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  const route = {
+    handler(request, response) {
+      response.writeHead(200);
+      response.end(JSON.stringify({ ok: true, url: request.url }));
+    },
+  };
+  const resumeOutcome = await dispatchSettings(route, { path: '/halt/resume', input: {}, token: 'test-token' });
+  assert.equal(resumeOutcome.status, 200);
+  assert.equal(resumeOutcome.body.url, '/api/tiktok-browser/halt/resume');
+
+  const openOutcome = await dispatchSettings(route, { path: '/halt/open', input: { keyword: 'AR' }, token: 'test-token' });
+  assert.equal(openOutcome.status, 200);
+  assert.equal(openOutcome.body.url, '/api/tiktok-browser/halt/open');
+});
+
+test('发布包包含系统代理模块且版本为 v0.3.0', async () => {
   const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(packageJson.version, '0.2.9');
+  assert.equal(packageJson.version, '0.3.0');
   assert.equal(packageJson.dsh.bundle.files.includes('services/system-proxy.mjs'), true);
   for (const file of packageJson.dsh.bundle.files) {
     assert.equal(existsSync(new URL(`../${file}`, import.meta.url)), true, `发布包缺少文件：${file}`);

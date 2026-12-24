@@ -1,8 +1,8 @@
 {
   "name": "dsh-tiktok-browser-local",
-  "version": "0.2.9",
+  "version": "0.3.0",
   "type": "module",
-  "description": "DSH 原生 TikTok 关键词素材采集工具（只读浏览 + 下载归档）",
+  "description": "跨 Agent 多平台广告素材采集工具（支持 DSH / MCP / CLI / Web 控制台，覆盖 TikTok 与广大大国际版 SocialPeta，只读浏览 + 画像打分 + 下载归档）",
   "author": "ZIO-sys",
   "repository": {
     "type": "git",
@@ -17,7 +17,10 @@
   "keywords": [
     "dsh-plugin",
     "dsh",
+    "mcp",
+    "mcp-server",
     "tiktok",
+    "socialpeta",
     "browser-automation",
     "ad-creative-collection"
   ],
@@ -26,14 +29,26 @@
     "dsh": ">=0.2.0-rc.2 <0.2.1-0 || >=0.2.1-rc.2 <0.4.0-0"
   },
   "main": "dsh-plugin.mjs",
+  "bin": {
+    "ad-creative-collector": "./cli.mjs",
+    "ad-creative-collector-mcp": "./mcp-server.mjs"
+  },
   "dependencies": {
     "playwright-core": ">=1.44.0 <2"
   },
   "scripts": {
-    "test": "node --test tests/regression.test.mjs tests/aspect.test.mjs tests/release-0.2.4.test.mjs"
+    "test": "node --test tests/regression.test.mjs tests/aspect.test.mjs tests/release-0.2.4.test.mjs tests/cross-agent.test.mjs",
+    "mcp": "node mcp-server.mjs",
+    "cli": "node cli.mjs",
+    "ui": "node cli.mjs ui --open"
   },
   "exports": {
     ".": "./dsh-plugin.mjs",
+    "./core": "./core.mjs",
+    "./mcp-server": "./mcp-server.mjs",
+    "./cli": "./cli.mjs",
+    "./web-server": "./web-server.mjs",
+    "./platforms": "./platforms/registry.mjs",
     "./client": "./client.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
@@ -51,6 +66,9 @@
         "package.json",
         "cordis.bundle.yml",
         "dsh-plugin.mjs",
+        "mcp-server.mjs",
+        "cli.mjs",
+        "web-server.mjs",
         "client.js",
         "native-settings.mjs",
         "native-settings-transport.mjs",
@@ -74,6 +92,7 @@
         "services/system-proxy.mjs",
         "services/retry.mjs",
         "services/model-gateway.mjs",
+        "services/standalone-dsh-models.mjs",
         "services/token-budget.mjs",
         "services/aix-adapter.mjs",
         "services/downloader.mjs",
@@ -84,6 +103,7 @@
         "collect/extract.mjs",
         "collect/pipeline.mjs",
         "collect/archive.mjs",
+        "collect/mp4-probe.mjs",
         "collect/frames.mjs",
         "collect/judge-rule.mjs",
         "collect/judge-model.mjs",
@@ -92,11 +112,14 @@
         "collect/library.mjs",
         "collect/batch.mjs",
         "collect/report.mjs",
+        "platforms/registry.mjs",
+        "platforms/socialpeta.mjs",
         "locale/zh.json",
         "locale/en.json",
         "icon.svg",
         "LICENSE",
-        "README.md"
+        "README.md",
+        "mcp_config.example.json"
       ]
     }
   }

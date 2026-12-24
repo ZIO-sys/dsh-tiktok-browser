@@ -9,6 +9,8 @@ const WRITES = new Set([
   'directory/pick',
   'run/start',
   'run/stop',
+  'halt/resume',
+  'halt/open',
   'profiles/material/build',
   'profiles/material/save',
   'profiles/material/delete',

@@ -1,5 +1,89 @@
 # dsh-tiktok-browser-local
 
-**安装**：[github.com/ZIO-sys/dsh-tiktok-browser](https://github.com/ZIO-sys/dsh-tiktok-browser)
+跨 Agent 多平台广告视频素材采集工具：驱动独立隔离的 Microsoft Edge 浏览器只读检索、硬规则筛选、多模态视觉画像打分与无水印自动归档。
 
-**许可**：素材禁止商用；二创在公开渠道须署名（[同上链接](https://github.com/ZIO-sys/dsh-tiktok-browser)）。
+- **GitHub**：[github.com/ZIO-sys/dsh-tiktok-browser](https://github.com/ZIO-sys/dsh-tiktok-browser)
+- **npm**：`dsh-tiktok-browser-local`
+- **许可**：代码采用 MIT 协议；**采集素材禁止商用，二创在公开渠道须署名**（[同上链接](https://github.com/ZIO-sys/dsh-tiktok-browser)）。
+
+---
+
+## 核心特性
+
+1. **全宿主 / 跨 Agent 运行**
+   - **DeepSeek Harness (DSH)**：保留完整原生插件与可视化设置页体验。
+   - **标准 MCP Server (`mcp-server.mjs`)**：零外部依赖，兼容 newline 与 `Content-Length` 双帧协议，可直接接入 Antigravity、Claude Code、Cursor、WorkBuddy、Windsurf、Cline 等任意支持 MCP 的 Agent（共暴露 18 个工具）。
+   - **命令行工具 (`cli.mjs` / `ad-creative-collector`)**：支持诊断、开页、扩展关键词采集、单次搜索、导出 CSV、生成日报与拉起面板。
+   - **独立本地 Web 控制台 (`web-server.mjs`)**：脱离 DSH 时一键在 `http://127.0.0.1:9380` 启动完整可视化配置与采集面板。
+
+2. **多广告素材平台架构**
+   - **TikTok (`tiktok`)**：搜索列表提取、无水印原片直链下载、9:16 竖屏硬规则校验。
+   - **广大大国际版 (`socialpeta` / 别名 `guangdada`)**：拦截并改写 `/napi/v1/creative/list` 请求与响应，默认强制筛选 **近 `<= 30` 天内素材**、**视频时长 `< 60s`**、**`9:16` 竖屏格式**，并在 MP4 下载后通过纯 JS ISO-BMFF 二进制盒子探针（含 `tkhd` 旋转矩阵）复核真实像素宽高与时长，不达标自动剔除。
+   - **ADX 海外版 (`adx`)**：已在平台注册表中预留标准化适配器接口。
+
+3. **独立模型网关桥接与稳定性加固**
+   - 脱离 DSH 宿主时自动解析 `~/.dsh/profiles/desktop/cordis.patch.yml` 与 `~/.dsh/.credentials.yaml` 桥接 OpenAI 兼容模型，同时支持 `config.json` 与环境变量覆盖。
+   - 支持系统固定代理、PAC、TUN 透明代理直连探测及本机 Clash/Mihomo 常见端口回退，不缓存瞬时探测失败。
+   - 精准区分真实人机验证/登录挑战与普通作品文案，支持按平台独立挂起（`CAPTCHA_REQUIRED` / `LOGIN_REQUIRED`）并在人工完成后自动恢复。
+
+---
+
+## 快速接入
+
+### 1. DeepSeek Harness (DSH)
+在 DSH 插件管理中安装 `dsh-tiktok-browser-local`（或从 GitHub 仓库安装）并启用即可。
+
+### 2. MCP Server（Antigravity / Claude Code / Cursor / WorkBuddy 等）
+参考仓库内的 `mcp_config.example.json` 将服务加入 Agent 的 MCP 配置文件：
+
+```json
+{
+  "mcpServers": {
+    "ad-creative-collector": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "--package=dsh-tiktok-browser-local",
+        "ad-creative-collector-mcp"
+      ]
+    }
+  }
+}
+```
+
+若使用本地克隆目录运行，也可直接指定 `node /path/to/mcp-server.mjs`。
+
+### 3. CLI 常用命令
+
+```bash
+# 环境与代理自检 / 查看已支持平台
+npx ad-creative-collector diagnostics
+npx ad-creative-collector platforms
+
+# 打开专用浏览器（首次登录广大大国际版或解除验证码）
+npx ad-creative-collector open --platform socialpeta
+npx ad-creative-collector resume
+
+# 按种子词在广大大国际版采集 <=30天、<60s 的 9:16 竖屏广告视频
+npx ad-creative-collector run --platform socialpeta --seeds "AR game,face filter game" --targetCount 6 --targetVideos 10 --maxAdDays 30 --maxDurationSec 60
+
+# 启动独立 Web 可视化控制台（http://127.0.0.1:9380）
+npx ad-creative-collector ui --open
+```
+
+### 4. 可选环境变量
+- `TIKTOK_BROWSER_HOME`：自定义运行态目录（默认 `~/.dsh/tiktok-browser`，存放 `config.json`、专用 Edge Profile、素材库与状态文件）。
+- `TIKTOK_PROXY_SERVER`：手动指定 HTTP 代理地址（如 `http://127.0.0.1:7897`）。
+- `TIKTOK_MODEL_BASE_URL` / `TIKTOK_MODEL_API_KEY` / `TIKTOK_TEXT_MODEL` / `TIKTOK_VISION_MODEL`：脱离 DSH 运行时的独立 OpenAI 兼容模型覆盖项。
+
+---
+
+## 更新日志
+
+### v0.3.0
+- **跨 Agent 支持**：新增零依赖 MCP Stdio 服务器（`mcp-server.mjs`）、全功能 CLI（`cli.mjs`）、独立本地 Web 控制台（`web-server.mjs`）以及独立 DSH 模型配置桥接器（`services/standalone-dsh-models.mjs`）。
+- **多平台架构与广大大国际版 (`socialpeta.com`)**：新增平台注册表（`platforms/registry.mjs`）、广大大国际版采集适配器（`platforms/socialpeta.mjs`）及纯 JS MP4 分辨率/旋转矩阵/时长二进制探针（`collect/mp4-probe.mjs`），支持 `<= 30 天`、`< 60s` 与 `9:16` 竖屏双重硬性过滤。
+- **稳定性与防误判修复**：
+  - 支持 TUN 直连与本机代理端口自动回退，移除失败探测缓存避免瞬时网络抖动锁死。
+  - 修复专用 Edge 并发启动锁与空白标签页复用，退出 CLI/MCP 时使用 `child.unref()` 保持浏览器后台存活。
+  - 收紧验证码文本匹配规则，防止含 `verify` 的普通视频标题/文案误触发挂起；支持跨平台独立挂起状态校验与自动清理恢复。

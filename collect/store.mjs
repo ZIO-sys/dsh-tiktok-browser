@@ -1,7 +1,7 @@
 // store.mjs — 候选与去重的本地存储（JSONL 追加写，读时按 videoId 合并）。
 // M2 先用 JSONL 避免原生依赖；M3 需要查询/统计时再迁 SQLite。
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const CANDIDATE_STATUS = Object.freeze({
@@ -17,6 +17,10 @@ export const CANDIDATE_STATUS = Object.freeze({
   SKIPPED_LANGUAGE: 'skipped_language',
   // 画幅不符：非 9:16 竖屏（含分辨率未知），不下载、不判定，只留记录。
   SKIPPED_ASPECT: 'skipped_aspect',
+  // 视频时长超限（例如要求 < 60s），不下载或探针复核后清理，不调视觉模型。
+  SKIPPED_DURATION: 'skipped_duration',
+  // 素材投放/发现天数超限（例如要求 <= 30 天），不下载、不调视觉模型。
+  SKIPPED_RECENCY: 'skipped_recency',
   // P2-1：与已有素材重复（画面指纹/文案高度相似），不归档、不判定。
   DUPLICATE: 'duplicate',
 });
@@ -207,14 +211,19 @@ export function createStore({ stateDir, controlDir }) {
     readHalt() {
       if (!existsSync(haltFile)) return null;
       try {
-        return JSON.parse(readFileSync(haltFile, 'utf8'));
+        const parsed = JSON.parse(readFileSync(haltFile, 'utf8'));
+        return parsed && typeof parsed === 'object' ? parsed : null;
       } catch {
         return null;
       }
     },
 
     clearHalt() {
-      if (existsSync(haltFile)) atomicWrite(haltFile, null);
+      try {
+        rmSync(haltFile, { force: true });
+      } catch {
+        if (existsSync(haltFile)) atomicWrite(haltFile, null);
+      }
       return true;
     },
   };
