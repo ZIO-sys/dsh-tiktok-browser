@@ -1,8 +1,8 @@
-// frames.mjs — 从本地 mp4 抽若干关键帧并转 base64，供视觉模型打分。
-// 优先使用随包内置的 @ffmpeg-installer/ffmpeg（或 ffmpeg-static）预编译二进制，开箱即用免装 ffmpeg；
-// 若运行在特殊平台未命中内置二进制，再自动回退到 Python imageio_ffmpeg、WorkBuddy 或系统 PATH。
+// frames.mjs — 从本地 mp4 抽取关键帧并转 base64，供视觉模型打分。
+// 针对广告买量素材默认采用「黄金前 3 秒双钩子帧 + 中段核心展示 + 尾段转化(CTA)」4 帧采样策略，
+// 支持异步并行抽帧（extractFramesAsync）与内置 @ffmpeg-installer/ffmpeg 预编译二进制免装运行。
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_DIR = join(MODULE_DIR, '..');
+
+export const DEFAULT_FRAME_COUNT = 4;
 
 function listDir(dir) {
   try {
@@ -157,24 +159,64 @@ export function findFfmpeg({ env = process.env } = {}) {
   return null;
 }
 
-/** 按视频时长算抽帧时间点（避开首尾黑帧）。 */
-export function frameTimes(durationSec, count = 3) {
-  const total = Number(durationSec);
-  const safe = Number.isFinite(total) && total > 1 ? total : 15;
-  const n = Math.max(1, Math.min(Number(count) || 3, 5));
-  const points = [];
-  for (let i = 0; i < n; i += 1) {
-    const ratio = n === 1 ? 0.3 : 0.08 + (0.72 * i) / (n - 1);
-    points.push(Number(Math.min(Math.max(safe * ratio, 0.4), Math.max(safe - 0.6, 0.4)).toFixed(2)));
-  }
-  return points;
+/** 标注单帧所属广告节奏阶段，供视觉大模型精准定位黄金前 3 秒钩子。 */
+export function describeFrameStage(timeSec, index = 0, totalCount = DEFAULT_FRAME_COUNT) {
+  const t = Number(timeSec) || 0;
+  if (t <= 1.3) return '黄金前3秒·开场首帧钩子';
+  if (t <= 3.0) return '黄金前3秒·钩子推进帧';
+  if (totalCount >= 3 && index === totalCount - 1) return '尾段·转化/行动号召(CTA)';
+  return '中段·核心玩法/卖点展示';
 }
 
 /**
- * 抽帧并返回 base64 数组。
- * @returns {{ok:boolean, frames:Array<{time:number,mime:string,data:string,bytes:number}>, code?:string, message?:string, ffmpeg?:string}}
+ * 按广告买量结构计算抽帧时间点（避开 0.0s 首尾纯黑帧，锁定黄金前 3 秒钩子）：
+ * - 默认 4 帧（时长 >= 6s）：0.8s（开场钩子）、~2.4s（前 3 秒钩子推进）、48%（中段核心展示）、82%（尾段转化/CTA）
+ * - 3 帧（时长 >= 6s）：0.9s（前 3 秒钩子）、45%（中段核心展示）、80%（尾段转化/CTA）
  */
-export function extractFrames(videoPath, { durationSec, count = 3, width = 480, tmpDir, ffmpeg, signal } = {}) {
+export function frameTimes(durationSec, count = DEFAULT_FRAME_COUNT) {
+  const total = Number(durationSec);
+  const safe = Number.isFinite(total) && total > 1 ? total : 15;
+  const n = Math.max(1, Math.min(Number(count) || DEFAULT_FRAME_COUNT, 8));
+  const maxT = Math.max(0.4, Number((safe - 0.5).toFixed(2)));
+  const clamp = (value) => Number(Math.min(Math.max(value, 0.4), maxT).toFixed(2));
+
+  let rawPoints = [];
+  if (safe >= 6) {
+    if (n === 1) {
+      rawPoints = [clamp(1.0)];
+    } else if (n === 2) {
+      rawPoints = [clamp(1.0), clamp(safe * 0.5)];
+    } else if (n === 3) {
+      rawPoints = [clamp(0.9), clamp(Math.max(3.2, safe * 0.45)), clamp(Math.max(4.4, safe * 0.8))];
+    } else if (n === 4) {
+      rawPoints = [
+        clamp(0.8),
+        clamp(Math.min(2.4, safe * 0.26)),
+        clamp(Math.max(3.5, safe * 0.48)),
+        clamp(Math.max(4.6, safe * 0.82)),
+      ];
+    } else {
+      rawPoints = [clamp(0.8), clamp(Math.min(2.4, safe * 0.24))];
+      const remain = n - 2;
+      for (let i = 0; i < remain; i += 1) {
+        const ratio = remain === 1 ? 0.55 : 0.38 + (0.47 * i) / (remain - 1);
+        rawPoints.push(clamp(Math.max(3.4, safe * ratio)));
+      }
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      const ratio = n === 1 ? 0.35 : 0.12 + (0.76 * i) / (n - 1);
+      rawPoints.push(clamp(safe * ratio));
+    }
+  }
+
+  return [...new Set(rawPoints)].sort((a, b) => a - b);
+}
+
+/**
+ * 同步抽帧并返回 base64 数组（兼容同步调用方）。
+ */
+export function extractFrames(videoPath, { durationSec, count = DEFAULT_FRAME_COUNT, width = 480, tmpDir, ffmpeg, signal } = {}) {
   if (!videoPath || !existsSync(videoPath)) {
     return { ok: false, frames: [], code: 'VIDEO_NOT_FOUND', message: '找不到本地视频文件，无法抽帧。' };
   }
@@ -182,24 +224,31 @@ export function extractFrames(videoPath, { durationSec, count = 3, width = 480, 
   if (!bin) {
     return { ok: false, frames: [], code: 'FFMPEG_MISSING', message: '未找到 ffmpeg，请重新执行 npm install 或设置 TIKTOK_FFMPEG 指向可执行文件。' };
   }
-  const workDir = tmpDir || join(tmpdir(), `tiktok-frames-${process.pid}-${Date.now()}`);
+  const workDir = tmpDir || join(tmpdir(), `tiktok-frames-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
   mkdirSync(workDir, { recursive: true });
 
   const times = frameTimes(durationSec, count);
   const frames = [];
   try {
-    for (const time of times) {
+    for (let idx = 0; idx < times.length; idx += 1) {
+      const time = times[idx];
       signal?.throwIfAborted?.();
-      const out = join(workDir, `f-${String(time).replace('.', '_')}.jpg`);
+      const out = join(workDir, `f-${idx}-${String(time).replace('.', '_')}.jpg`);
       execFileSync(
         bin,
         ['-y', '-loglevel', 'error', '-ss', String(time), '-i', videoPath, '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', out],
-        { stdio: 'ignore', timeout: 30_000 },
+        { stdio: 'ignore', timeout: 30_000, windowsHide: true },
       );
       if (!existsSync(out)) continue;
       const bytes = statSync(out).size;
       if (bytes < 1024) continue;
-      frames.push({ time, mime: 'image/jpeg', data: readFileSync(out).toString('base64'), bytes });
+      frames.push({
+        time,
+        stage: describeFrameStage(time, idx, times.length),
+        mime: 'image/jpeg',
+        data: readFileSync(out).toString('base64'),
+        bytes,
+      });
     }
   } catch (error) {
     return { ok: false, frames, code: 'FRAME_EXTRACT_FAILED', message: String(error?.message || error).slice(0, 200), ffmpeg: bin };
@@ -215,4 +264,80 @@ export function extractFrames(videoPath, { durationSec, count = 3, width = 480, 
     return { ok: false, frames, code: 'FRAME_EXTRACT_EMPTY', message: '抽帧结果为空，视频可能损坏或编码不受支持。', ffmpeg: bin };
   }
   return { ok: true, frames, ffmpeg: bin };
+}
+
+function runFfmpegSingleFrame(bin, videoPath, time, outPath, width, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error('Aborted'));
+      return;
+    }
+    const child = execFile(
+      bin,
+      ['-y', '-loglevel', 'error', '-ss', String(time), '-i', videoPath, '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', outPath],
+      { timeout: 30_000, windowsHide: true },
+      (error) => {
+        if (error) reject(error);
+        else resolve(outPath);
+      },
+    );
+    if (signal) {
+      const onAbort = () => {
+        try { child.kill(); } catch {}
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      child.once('close', () => signal.removeEventListener('abort', onAbort));
+    }
+  });
+}
+
+/**
+ * 异步并行抽帧（多时间点并发调用快速输入端 seek，不阻塞事件循环，供并发采集管线使用）。
+ */
+export async function extractFramesAsync(videoPath, { durationSec, count = DEFAULT_FRAME_COUNT, width = 480, tmpDir, ffmpeg, signal } = {}) {
+  if (!videoPath || !existsSync(videoPath)) {
+    return { ok: false, frames: [], code: 'VIDEO_NOT_FOUND', message: '找不到本地视频文件，无法抽帧。' };
+  }
+  const bin = ffmpeg || findFfmpeg();
+  if (!bin) {
+    return { ok: false, frames: [], code: 'FFMPEG_MISSING', message: '未找到 ffmpeg，请重新执行 npm install 或设置 TIKTOK_FFMPEG 指向可执行文件。' };
+  }
+  const workDir = tmpDir || join(tmpdir(), `tiktok-frames-async-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+  mkdirSync(workDir, { recursive: true });
+
+  const times = frameTimes(durationSec, count);
+  try {
+    const tasks = times.map(async (time, idx) => {
+      const out = join(workDir, `f-${idx}-${String(time).replace('.', '_')}.jpg`);
+      await runFfmpegSingleFrame(bin, videoPath, time, out, width, signal);
+      if (!existsSync(out)) return null;
+      const bytes = statSync(out).size;
+      if (bytes < 1024) return null;
+      return {
+        index: idx,
+        time,
+        stage: describeFrameStage(time, idx, times.length),
+        mime: 'image/jpeg',
+        data: readFileSync(out).toString('base64'),
+        bytes,
+      };
+    });
+
+    const settled = await Promise.all(tasks);
+    const frames = settled
+      .filter(Boolean)
+      .sort((a, b) => a.index - b.index)
+      .map(({ index: _idx, ...rest }) => rest);
+
+    if (!frames.length) {
+      return { ok: false, frames: [], code: 'FRAME_EXTRACT_EMPTY', message: '抽帧结果为空，视频可能损坏或编码不受支持。', ffmpeg: bin };
+    }
+    return { ok: true, frames, ffmpeg: bin };
+  } catch (error) {
+    return { ok: false, frames: [], code: 'FRAME_EXTRACT_FAILED', message: String(error?.message || error).slice(0, 200), ffmpeg: bin };
+  } finally {
+    try {
+      rmSync(workDir, { recursive: true, force: true });
+    } catch {}
+  }
 }

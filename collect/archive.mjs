@@ -278,7 +278,7 @@ export async function fetchVideoToFile(page, url, destFile, { referer, timeoutMs
 function isTikTokMediaOrReferer(url, referer) {
   const ref = String(referer || '');
   if (/tiktok\.com/i.test(ref)) return true;
-  if (ref && /socialpeta\.com|guangdada\.net|dataeye\.com/i.test(ref)) return false;
+  if (ref && /socialpeta\.com|guangdada\.net/i.test(ref)) return false;
   return /tiktok\.com|tiktokcdn|byteoversea|ibytedtos|muscdn|musical\.ly/i.test(String(url || ''));
 }
 
@@ -389,7 +389,7 @@ async function fetchVideoToFileInner(page, url, destFile, tmp, { referer, timeou
 
   mkdirSync(join(destFile, '..'), { recursive: true });
 
-  // 非 TikTok 平台（如广大大 SocialPeta / ADX）的云端 CDN mp4 直链直接走浏览器 request 或 Node fetch，不强制切去 tiktok.com。
+  // 非 TikTok 平台（如广大大 SocialPeta）的云端 CDN mp4 直链直接走浏览器 request 或 Node fetch，不强制切去 tiktok.com。
   if (!isTikTokMediaOrReferer(url, referer)) {
     return fetchExternalCdnVideoToFile(page, url, destFile, tmp, { referer, timeoutMs });
   }

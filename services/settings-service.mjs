@@ -29,7 +29,7 @@ const FIELDS = Object.freeze({
   // 本次采集数量：>0 时按「成功归档数」采集，采满即停，每词不设条数上限；
   // 0/留空 = 沿用「关键词数 × 每词条数」的旧行为。
   'search.targetVideos': { kind: 'integer', min: 0, max: 200, allowEmpty: true },
-  'search.platform': { kind: 'enum', values: ['tiktok', 'socialpeta', 'guangdada', 'adx'], allowEmpty: true },
+  'search.platform': { kind: 'enum', values: ['tiktok', 'socialpeta', 'guangdada'], allowEmpty: true },
   'search.maxAdDays': { kind: 'integer', min: 0, max: 3650, allowEmpty: true },
   'search.maxDurationSec': { kind: 'integer', min: 0, max: 600, allowEmpty: true },
   'search.queryLanguage': { kind: 'string' },
@@ -44,6 +44,7 @@ const FIELDS = Object.freeze({
   'collect.maxDelayMs': { kind: 'integer', min: 0, max: 120_000 },
   'collect.batchPauseEvery': { kind: 'integer', min: 1, max: 10_000 },
   'collect.batchPauseMs': { kind: 'integer', min: 0, max: 600_000 },
+  'collect.concurrency': { kind: 'integer', min: 1, max: 8, allowEmpty: true },
   'judge.threshold': { kind: 'number', min: 0, max: 100 },
   'judge.modelWeight': { kind: 'number', min: 0, max: 1 },
   'judge.prefilter': { kind: 'enum', values: ['off', 'rule'] },

@@ -104,7 +104,7 @@ export async function runCli(argv = process.argv.slice(2), { env = process.env }
       usage: [
         'node cli.mjs tools                                  # 列出全部可用工具与 JSON Schema',
         'node cli.mjs diagnostics                            # 本机环境、Edge、代理连通性自检',
-        'node cli.mjs platforms                              # 查看支持/规划中的采集平台（tiktok/guangdada/adx）',
+        'node cli.mjs platforms                              # 查看支持的采集平台（tiktok/guangdada）',
         'node cli.mjs profiles                               # 查看素材打分画像与模型状态',
         'node cli.mjs open [keyword]                         # 打开专用 Edge 窗口（不触碰个人浏览器）',
         'node cli.mjs resume                                 # 手动过完验证码后解除挂起',

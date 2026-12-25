@@ -24,7 +24,14 @@ import { createMcpServer, getMcpToolDefinitions } from '../mcp-server.mjs';
 import { parseCliArgs } from '../cli.mjs';
 import { startStandaloneWebServer } from '../web-server.mjs';
 import { BrowserController } from '../core.mjs';
-import { findFfmpeg, resolveBundledFfmpeg } from '../collect/frames.mjs';
+import {
+  DEFAULT_FRAME_COUNT,
+  describeFrameStage,
+  findFfmpeg,
+  frameTimes,
+  resolveBundledFfmpeg,
+} from '../collect/frames.mjs';
+import { buildPrompt } from '../collect/judge-model.mjs';
 import {
   normalizePathForCompare,
   parseProfileProcessCommandLine,
@@ -178,17 +185,18 @@ test('standalone-dsh-models: 解析 cordis.patch.yml 与 .credentials.yaml 并�
   }
 });
 
-test('platforms/registry: tiktok 与广大大国际版 socialpeta(别名 guangdada) 均已就绪，adx 规划中', () => {
+test('platforms/registry: 仅保留 tiktok 与广大大 socialpeta(别名 guangdada)，已彻底移除 adx', () => {
   const list = listPlatforms();
-  assert.ok(list.some((item) => item.id === 'tiktok' && item.ready === true));
-  assert.ok(list.some((item) => item.id === 'socialpeta' && item.ready === true && item.proxyPolicy === 'optional'));
-  assert.ok(list.some((item) => item.id === 'adx' && item.ready === false));
+  assert.equal(list.length, 2);
+  assert.ok(list.some((item) => item.id === 'tiktok' && item.name === 'tiktok' && item.ready === true));
+  assert.ok(list.some((item) => item.id === 'socialpeta' && item.name === '广大大' && item.ready === true && item.proxyPolicy === 'optional'));
+  assert.equal(list.some((item) => item.id === 'adx'), false);
 
   assert.equal(resolveReadyPlatform('tiktok').ok, true);
   assert.equal(resolveReadyPlatform('socialpeta').ok, true);
   assert.equal(resolveReadyPlatform('guangdada').ok, true);
   assert.equal(resolveReadyPlatform('guangdada').platform.id, 'socialpeta');
-  assert.equal(resolveReadyPlatform('adx').code, 'PLATFORM_NOT_IMPLEMENTED');
+  assert.equal(resolveReadyPlatform('adx').code, 'PLATFORM_UNKNOWN');
   assert.equal(resolveReadyPlatform('unknown-site').code, 'PLATFORM_UNKNOWN');
 });
 
@@ -467,6 +475,12 @@ test('web-server & cli: 独立本地 Web 控制台提供 HTML、client.js 与 /a
     assert.equal(htmlRes.status, 200);
     const htmlText = await htmlRes.text();
     assert.match(htmlText, /广告素材采集控制台/);
+    assert.doesNotMatch(htmlText, /esm\.sh/);
+
+    const reactRes = await fetch(`${panel.url}/vendor/react.production.min.js`);
+    assert.equal(reactRes.status, 200);
+    const reactDomRes = await fetch(`${panel.url}/vendor/react-dom.production.min.js`);
+    assert.equal(reactDomRes.status, 200);
 
     const stateRes = await fetch(`${panel.url}/api/tiktok-browser/state`);
     assert.equal(stateRes.status, 200);
@@ -578,4 +592,135 @@ test('v0.3.1 开箱即用: 内置 @ffmpeg-installer/ffmpeg 解析、Node 20+ 兼
   assert.equal(scutilParsed.supported, true);
   assert.equal(scutilParsed.enabled, true);
   assert.equal(scutilParsed.server, '127.0.0.1:7890');
+
+  // 6) v0.3.2 黄金前 3 秒双钩子抽帧时间轴（即使 45s 长视频也必须在前 3 秒内采样 2 帧）
+  assert.equal(DEFAULT_FRAME_COUNT, 4);
+  const longVideoTimes = frameTimes(45, 4);
+  assert.equal(longVideoTimes.length, 4);
+  assert.ok(longVideoTimes[0] <= 1.2, `第1帧应落在开场 1.2s 内，实际 ${longVideoTimes[0]}`);
+  assert.ok(longVideoTimes[1] <= 3.0, `第2帧应落在前 3s 钩子窗口内，实际 ${longVideoTimes[1]}`);
+  assert.ok(longVideoTimes[2] > 15 && longVideoTimes[2] < 30);
+  assert.ok(longVideoTimes[3] > 30);
+  assert.match(describeFrameStage(longVideoTimes[0], 0, 4), /黄金前3秒/);
+  assert.match(describeFrameStage(longVideoTimes[1], 1, 4), /黄金前3秒/);
+
+  const promptText = buildPrompt(
+    { name: '游戏特效', mustHave: ['真人'], niceToHave: [], mustNot: [] },
+    { desc: 'AR game', duration: 45 },
+    {
+      threshold: 60,
+      frames: longVideoTimes.map((t, idx) => ({ time: t, stage: describeFrameStage(t, idx, 4) })),
+    },
+  );
+  assert.match(promptText, /关键帧时间轴/);
+  assert.match(promptText, /黄金前3秒·开场首帧钩子/);
+});
+
+test('v0.3.2 并发采集流水线: 多条 CDN 候选并行下载与打分，且 stopAfter 精准控流不超采', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sp-concurrent-test-'));
+  const downloadsDir = join(root, 'downloads');
+  const stateDir = join(root, 'state');
+  const store = createStore({ stateDir });
+  const mp4Vertical = buildSyntheticMp4({ width: 1080, height: 1920, durationSec: 20 });
+
+  let activeRequests = 0;
+  let maxObservedConcurrency = 0;
+  let totalRequests = 0;
+  const cdnServer = http.createServer((req, res) => {
+    totalRequests += 1;
+    activeRequests += 1;
+    if (activeRequests > maxObservedConcurrency) maxObservedConcurrency = activeRequests;
+    setTimeout(() => {
+      activeRequests -= 1;
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': mp4Vertical.length });
+      res.end(mp4Vertical);
+    }, 120);
+  });
+  await new Promise((resolve) => cdnServer.listen(0, '127.0.0.1', resolve));
+  const port = cdnServer.address().port;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const listeners = new Map();
+  let currentUrl = 'about:blank';
+  const makePage = () => ({
+    url: () => currentUrl,
+    isClosed: () => false,
+    bringToFront: async () => {},
+    route: async () => {},
+    unroute: async () => {},
+    on: (evt, fn) => { listeners.set(evt, fn); },
+    off: (evt) => { listeners.delete(evt); },
+    evaluate: async () => ({
+      url: currentUrl,
+      title: 'SocialPeta',
+      loginRequired: false,
+      verificationRequired: false,
+      quotaExhausted: false,
+      blocked: false,
+    }),
+    goto: async (targetUrl) => {
+      currentUrl = targetUrl;
+      const onResp = listeners.get('response');
+      if (onResp) {
+        await onResp({
+          url: () => 'https://socialpeta.com/napi/v1/creative/list',
+          json: async () => ({
+            id: 'SUCCESS',
+            data: Array.from({ length: 6 }, (_, i) => ({
+              ad_key: `conc_${i + 1}`,
+              ads_type: 2,
+              video_duration: 20,
+              days_count: 5,
+              first_seen: nowSec - 3 * 86_400,
+              title: `Concurrent item ${i + 1}`,
+              resource_urls: [{ video_url: `http://127.0.0.1:${port}/v_${i + 1}.mp4` }],
+            })),
+          }),
+        });
+      }
+    },
+  });
+
+  try {
+    // 1) 无 stopAfter 时 3 路并发全速下载 6 条
+    const fullRun = await runSearch({
+      searchPage: makePage(),
+      getPage: async () => makePage(),
+      store,
+      config: { collect: { concurrency: 3, minDelayMs: 0, maxDelayMs: 0 } },
+      query: 'concurrent_all',
+      limit: 6,
+      platform: 'socialpeta',
+      download: true,
+      downloadsDir,
+      judge: false,
+    });
+    assert.equal(fullRun.ok, true);
+    assert.equal(fullRun.succeeded, 6);
+    assert.ok(maxObservedConcurrency >= 2, `期望观察到 >=2 并发下载，实际峰值 ${maxObservedConcurrency}`);
+
+    // 2) stopAfter=2 时精准达标停止，不浪费后续 4 条下载
+    totalRequests = 0;
+    const store2 = createStore({ stateDir: join(root, 'state2') });
+    const cappedRun = await runSearch({
+      searchPage: makePage(),
+      getPage: async () => makePage(),
+      store: store2,
+      config: { collect: { concurrency: 3, minDelayMs: 0, maxDelayMs: 0 } },
+      query: 'concurrent_cap',
+      limit: 6,
+      stopAfter: 2,
+      platform: 'socialpeta',
+      download: true,
+      downloadsDir: join(root, 'downloads2'),
+      judge: false,
+    });
+    assert.equal(cappedRun.ok, true);
+    assert.equal(cappedRun.targetReached, true);
+    assert.equal(cappedRun.succeeded, 2);
+    assert.equal(totalRequests, 2);
+  } finally {
+    await new Promise((resolve) => cdnServer.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  }
 });

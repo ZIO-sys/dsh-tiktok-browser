@@ -76,7 +76,7 @@ window.__ModuleLoader__.load({
       borderColor: 'var(--dsw-alias-label-danger, #c00)',
       color: 'var(--dsw-alias-label-danger, #c00)',
     };
-    const CATEGORIES = ['基础设置', '样例与画像', '视频观看', '下载与归档', '素材库', '自检与用量'];
+    const CATEGORIES = ['基础设置', '样例与画像', '视频观看', '下载与归档', '自检与用量'];
     const CANDIDATE_PAGE_SIZE = 30;
     // 素材列表只展示最近 3 天采集的素材；超期记录仅从列表隐藏，不删文件、不改库数据。
     const LIBRARY_HIDE_AFTER_DAYS = 3;
@@ -404,109 +404,9 @@ window.__ModuleLoader__.load({
         return () => { alive.current = false; clearInterval(timer); };
       }, [api, busy]);
 
-      // 候选库快照：先按状态/关键词/时间/评分把整库取下来，再在客户端派生“隐藏超 3 天”与
-      // videoId 精确检索、切片分页。这样即使宿主进程还跑着旧的服务端代码（忽略 videoId、
-      // 不做自动隐藏），界面行为也保持一致。
-      // videoId 与页码都不进 candidateKey：输入、检索、翻页都只重新派生，不重复请求整库。
-      const candidateKey = `${candidateFilter.status}|${candidateFilter.query}|${candidateFilter.sinceDays}|${candidateFilter.date}|${candidateFilter.minScore}|${candidateFilter.reload}`;
-      useEffect(() => {
-        if (category !== '素材库') return undefined;
-        let cancelled = false;
-        setCandidateBusy(true);
-        (async () => {
-          const rows = [];
-          let statuses = candidateStatuses;
-          let offset = 0;
-          let lastTotal = 0;
-          for (let round = 0; round < CANDIDATE_MAX_FETCH_PAGES; round += 1) {
-            const value = await api.request('/library/candidates', {
-              status: candidateFilter.status,
-              query: candidateFilter.query,
-              sinceDays: Number(candidateFilter.sinceDays) || 0,
-              date: String(candidateFilter.date || '').trim(),
-              minScore: Number(candidateFilter.minScore) || 0,
-              videoId: '',
-              limit: CANDIDATE_FETCH_LIMIT,
-              offset,
-            }, { timeoutMs: 30_000 });
-            if (cancelled) return;
-            const batch = Array.isArray(value?.candidates) ? value.candidates : [];
-            if (Array.isArray(value?.statuses) && value.statuses.length) statuses = value.statuses;
-            lastTotal = Number(value?.total) || rows.length + batch.length;
-            rows.push(...batch);
-            offset += batch.length;
-            if (!value?.hasMore || !batch.length || offset >= lastTotal) break;
-          }
-          if (cancelled) return;
-          setCandidateStatuses(statuses);
-          setCandidateRows(rows);
-          setCandidateError('');
-          setCandidateBusy(false);
-        })().catch((failure) => {
-          if (cancelled) return;
-          setCandidateRows([]);
-          setCandidateError(failure.message || String(failure));
-          setCandidateBusy(false);
-        });
-        return () => { cancelled = true; };
-      }, [category, candidateKey, api]);
-
-      // 由快照派生当前页：隐藏超 3 天 → videoId 精确匹配 → 切片。任何一步变化都只重算派生结果。
-      useEffect(() => {
-        if (category !== '素材库') return;
-        const now = Date.now();
-        const hideAfterMs = LIBRARY_HIDE_AFTER_DAYS * 24 * 60 * 60 * 1000;
-        const wantedVideoId = String(candidateFilter.videoId || '').trim().toLowerCase();
-        const wantedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(candidateFilter.date || '').trim()) ? String(candidateFilter.date).trim() : '';
-        // 显式放宽时间范围、按 videoId 检索或按日期筛选时不隐藏，避免“筛选条件形同虚设”。
-        const keepOld = Boolean(wantedVideoId) || Boolean(wantedDate) || Number(candidateFilter.sinceDays) > LIBRARY_HIDE_AFTER_DAYS;
-        const visible = keepOld
-          ? candidateRows
-          : candidateRows.filter((row) => {
-            const stamp = Date.parse(row?.collectedAt || row?.updatedAt || '');
-            return !Number.isFinite(stamp) || now - stamp <= hideAfterMs;
-          });
-        // 按「采集日期」筛单日：服务端已按同一口径过滤，这里再兜一层，兼容宿主未热更新时返回的全量数据。
-        const dated = wantedDate
-          ? visible.filter((row) => {
-            const stamp = Date.parse(row?.collectedAt || row?.updatedAt || '');
-            if (!Number.isFinite(stamp)) return false;
-            const d = new Date(stamp);
-            const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-            return key === wantedDate;
-          })
-          : visible;
-        const matched = wantedVideoId
-          ? dated.filter((row) => String(row?.videoId || '').trim().toLowerCase() === wantedVideoId)
-          : dated;
-        const total = matched.length;
-        const totalPages = Math.max(1, Math.ceil(total / CANDIDATE_PAGE_SIZE));
-        const page = Math.min(candidateFilter.page, totalPages - 1);
-        const offset = page * CANDIDATE_PAGE_SIZE;
-        const counts = { byStatus: {} };
-        for (const row of matched) {
-          const status = row?.status || 'unknown';
-          counts.byStatus[status] = (counts.byStatus[status] || 0) + 1;
-        }
-        setCandidates({
-          total,
-          offset,
-          candidates: matched.slice(offset, offset + CANDIDATE_PAGE_SIZE),
-          hasMore: offset + CANDIDATE_PAGE_SIZE < total,
-          counts,
-          statuses: candidateStatuses,
-          hiddenByAge: keepOld ? 0 : candidateRows.length - visible.length,
-        });
-        if (page !== candidateFilter.page) {
-          setPageHint({
-            text: total === 0
-              ? '没有符合条件的素材，已回到列表首页。'
-              : `共 ${totalPages} 页，已跳转到第 ${totalPages} 页。`,
-            tone: 'info',
-          });
-          updateCandidateFilter({ page });
-        }
-      }, [category, candidateRows, candidateStatuses, candidateFilter.page, candidateFilter.videoId, candidateFilter.sinceDays, candidateFilter.date]);
+      // 已移除「素材库」顶部板块：保留空 effect 占位维持 Hook 顺序恒定，不再发起候选整库拉取。
+      useEffect(() => undefined, []);
+      useEffect(() => undefined, []);
 
       async function perform(key, action, success = '已保存。') {
         if (busy) return null;
@@ -1584,8 +1484,8 @@ window.__ModuleLoader__.load({
           section('搜索任务',
             h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 10 } },
               select('采集平台', draft.search.platform || 'tiktok', [
-                ['tiktok', 'TikTok 自然流 / 热门素材'],
-                ['socialpeta', '广大大国际版 (socialpeta.com)'],
+                ['tiktok', 'tiktok'],
+                ['socialpeta', '广大大'],
               ], (value) => setDraft((old) => patchAt(old, ['search', 'platform'], value))),
               field('素材天数上限（≤ N 天）', draft.search.maxAdDays, (value) => setDraft((old) => patchAt(old, ['search', 'maxAdDays'], numberInputValue(value))), { type: 'number', min: 0, max: 3650, placeholder: '默认 30' }),
               field('视频时长上限（< N 秒）', draft.search.maxDurationSec, (value) => setDraft((old) => patchAt(old, ['search', 'maxDurationSec'], numberInputValue(value))), { type: 'number', min: 0, max: 600, placeholder: '默认 60' })),
@@ -1607,7 +1507,7 @@ window.__ModuleLoader__.load({
             select('低成本预筛', draft.judge.prefilter, [['off', '关闭（每条都抽帧 + 调模型）'], ['rule', '规则预筛（低分/命中 mustNot 不抽帧、不调模型）']], (value) => setDraft((old) => patchAt(old, ['judge', 'prefilter'], value))),
             draft.judge.prefilter === 'rule'
               ? note('规则预筛已开启：规则分低于「阈值 − 20」或命中 mustNot 的素材直接拒绝，不抽帧、不调模型。')
-              : note('预筛关闭：每条候选都会抽 3 帧并调用视觉模型。开启“规则预筛”可让明显不合格的素材零成本被拒。'),
+              : note('预筛关闭：每条候选都会抽取黄金前 3 秒双钩子帧 + 中尾段共 4 帧并调用视觉模型。开启“规则预筛”可让明显不合格的素材零成本被拒。'),
             toggle('素材去重（同素材换标题/重发不重复归档）', draft.dedup.enabled, (value) => setDraft((old) => patchAt(old, ['dedup', 'enabled'], value))),
             draft.dedup.enabled
               ? note(`素材去重已开启：下载前先比文案（token 集 Jaccard ≥ 0.95 直接跳过），下载后再比 8 帧画面指纹（汉明 ≤ ${numberOrDefault(draft.dedup.videoDistance, INPUT_DEFAULTS.videoDistance)} 判重，文案 ≥ ${numberOrDefault(draft.dedup.textSimilarity, INPUT_DEFAULTS.textSimilarity)} 且汉明 ≤ 12 也判重）；命中记为“重复”，不归档、不调模型。`)
@@ -1665,134 +1565,6 @@ window.__ModuleLoader__.load({
             note('外部下载文件先进入 runtime staging，通过 MP4 文件头、最小体积和视频时长校验后才写入关键词/日期目录（只保留 mp4，不再生成同名 json）。')),
           section('AIX 可用性',
             ...(aix ? [note(`状态：${aix.ok ? '已检测' : '不可用'}`), aix.code && note(`错误码：${aix.code}`), aix.message && note(aix.message)] : [note('尚未读取 AIX 状态')]))),
-
-        category === '素材库' && h('div', { style: column },
-          section('候选素材',
-            h('div', { style: { display: 'grid', gridTemplateColumns: '150px 1fr 130px', gap: 10, alignItems: 'end' } },
-              select('状态筛选', candidateFilter.status, [['all', '全部状态'], ...(candidates?.statuses || []).map((item) => [item, CANDIDATE_STATUS_LABELS[item] || item])], (value) => updateCandidateFilter({ status: value, page: 0 })),
-              h('label', { style: column },
-                h('span', null, '采集日期'),
-                h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
-                  h('input', {
-                    type: 'date',
-                    value: candidateFilter.date,
-                    max: todayKey(),
-                    style: { ...control, flex: '1 1 auto', minWidth: 0 },
-                    onChange: (event) => updateCandidateFilter({ date: event.target.value, page: 0 }),
-                  }),
-                  h('button', {
-                    type: 'button',
-                    style: { ...buttonStyle, padding: '4px 10px', fontSize: 12, whiteSpace: 'nowrap' },
-                    onClick: () => updateCandidateFilter({ date: todayKey(), page: 0 }),
-                  }, '今天'),
-                  h('button', {
-                    type: 'button',
-                    style: { ...buttonStyle, padding: '4px 10px', fontSize: 12, whiteSpace: 'nowrap' },
-                    disabled: !candidateFilter.date,
-                    onClick: () => updateCandidateFilter({ date: '', page: 0 }),
-                  }, '清除'))),
-              select('人工评分', String(candidateFilter.minScore || 0), [['0', '不限分数'], ['1', '≥1 分'], ['2', '≥2 分'], ['3', '≥3 分'], ['4', '≥4 分'], ['5', '=5 分']], (value) => updateCandidateFilter({ minScore: Number(value), page: 0 }))),
-            h('div', {
-              style: {
-                ...card,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                borderLeft: '3px solid var(--dsw-alias-brand-primary, #1677ff)',
-              },
-            },
-              h('div', { style: { ...row, justifyContent: 'space-between', alignItems: 'baseline', gap: 8 } },
-                h('strong', { style: { fontSize: 13 } }, 'videoId 检索'),
-                note('粘贴完整 videoId，回车或点“检索”直接定位到该视频')),
-              h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-                h('div', { style: { position: 'relative', flex: '1 1 240px', minWidth: 180 } },
-                  h('input', {
-                    type: 'text',
-                    value: candidateFilter.videoId,
-                    style: { ...control, width: '100%', paddingRight: candidateFilter.videoId ? 30 : undefined },
-                    onChange: (event) => {
-                      setPageHint(null);
-                      updateCandidateFilter({ videoId: event.target.value, page: 0 });
-                    },
-                    onKeyDown: (event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault();
-                        runVideoIdSearch();
-                      }
-                    },
-                  }),
-                  candidateFilter.videoId && h('button', {
-                    type: 'button',
-                    title: '清空检索条件',
-                    style: { position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', border: 0, background: 'transparent', cursor: 'pointer', fontSize: 15, lineHeight: 1, padding: 0, color: 'var(--dsw-alias-label-secondary, #888)' },
-                    onClick: clearVideoIdSearch,
-                  }, '×')),
-                h('button', { type: 'button', style: { ...primaryStyle, minWidth: 72 }, disabled: candidateBusy || busyAny, onClick: runVideoIdSearch }, candidateBusy ? '检索中…' : '检索'),
-                h('button', { type: 'button', style: buttonStyle, disabled: candidateBusy || busyAny || !candidateFilter.videoId, onClick: clearVideoIdSearch }, '清空检索')),
-              h('div', { style: { ...row, gap: 10, flexWrap: 'wrap', alignItems: 'baseline' } },
-                candidateFilter.videoId
-                  ? h('span', { style: { ...muted, color: 'var(--dsw-alias-label-primary, #222)' } }, `检索 “${candidateFilter.videoId.trim()}”：命中 ${candidates?.total ?? 0} 条`)
-                  : h('span', { style: muted }, `共 ${candidates?.total ?? 0} 条`),
-                candidateFilter.date && h('span', { style: muted }, `采集日期 ${candidateFilter.date}`),
-                Number(candidates?.hiddenByAge) > 0 && h('span', { style: muted }, `已自动隐藏 ${candidates.hiddenByAge} 条超过 ${LIBRARY_HIDE_AFTER_DAYS} 天的旧素材（源文件与数据都保留）`),
-                h('span', { style: muted }, `反馈 ${state?.feedback?.summary?.total || 0} 条 · 收藏 ${state?.feedback?.summary?.favorite || 0} · 已评分 ${state?.feedback?.summary?.scored || 0}${state?.feedback?.pendingRebuild ? ` · 待重建 ${state.feedback.pendingRebuild}` : ''}`))),
-            h('div', { style: row },
-              h('button', { type: 'button', style: buttonStyle, disabled: candidateBusy || busyAny, onClick: () => updateCandidateFilter({ reload: (candidateFilter.reload || 0) + 1 }) }, candidateBusy ? '读取中…' : '刷新列表'),
-              h('button', { type: 'button', style: buttonStyle, disabled: candidateBusy || busyAny, onClick: () => void exportCandidates() }, busy === 'export' ? '导出中…' : '导出 CSV'),
-              exportResult?.file && h('button', { type: 'button', style: buttonStyle, disabled: busyAny, onClick: () => void revealFile(exportResult.file, 'report') }, '打开 CSV'),
-              h('span', { style: muted }, `共 ${candidates?.total ?? 0} 条 · 第 ${Math.floor((candidates?.offset || 0) / CANDIDATE_PAGE_SIZE) + 1} / ${Math.max(1, Math.ceil((Number(candidates?.total) || 0) / CANDIDATE_PAGE_SIZE))} 页 · 每页 ${CANDIDATE_PAGE_SIZE} 条`),
-              h('button', { type: 'button', style: buttonStyle, disabled: candidateBusy || (candidates?.offset || 0) <= 0, onClick: () => updateCandidateFilter({ page: Math.max(0, candidateFilter.page - 1) }) }, '上一页'),
-              h('button', { type: 'button', style: buttonStyle, disabled: candidateBusy || !candidates?.hasMore, onClick: () => updateCandidateFilter({ page: candidateFilter.page + 1 }) }, '下一页'),
-              h('span', { style: { ...muted, display: 'flex', alignItems: 'center', gap: 6 } },
-                h('input', {
-                  type: 'number',
-                  min: 1,
-                  value: pageInput,
-                  style: { ...control, width: 76, padding: '5px 8px' },
-                  onChange: (event) => setPageInput(event.target.value),
-                  onKeyDown: (event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault();
-                      jumpToPage();
-                    }
-                  },
-                }),
-                h('button', { type: 'button', style: buttonStyle, disabled: candidateBusy, onClick: jumpToPage }, '跳转'))),
-            pageHint && h('p', {
-              role: 'status',
-              style: {
-                ...muted,
-                color: pageHint.tone === 'error'
-                  ? 'var(--dsw-alias-label-danger, #c00)'
-                  : 'var(--dsw-alias-label-secondary, #555)',
-              },
-            }, pageHint.text),
-            h('div', { style: row }, ...Object.entries(candidates?.counts?.byStatus || {}).sort((a, b) => b[1] - a[1]).map(([status, count]) => h('span', { key: status, style: { ...muted, border: '1px solid var(--dsw-alias-border-l2, #ddd)', borderRadius: 14, padding: '3px 9px' } }, `${CANDIDATE_STATUS_LABELS[status] || status} ${count}`))),
-            candidateTable()),
-          section('评分回流（写样例库前必须手动确认）',
-            note(`待重建提示：${state?.feedback?.pendingRebuild || 0} 条回流发生在画像最近一次更新之后，需要到“样例与画像”手动重建画像才会生效。`),
-            toggle('回流时调用视觉模型生成描述', reflowDescribe, setReflowDescribe),
-            h('div', { style: row },
-              h('button', {
-                type: 'button',
-                style: reflowConfirm === 'positive' ? dangerStyle : buttonStyle,
-                disabled: busyAny,
-                onClick: () => {
-                  if (reflowConfirm === 'positive') void reflowByScore('positive');
-                  else setReflowConfirm('positive');
-                },
-              }, busy === 'reflow' ? '回流中…' : reflowConfirm === 'positive' ? '确认：把 ≥4 分加入正样例' : '把 ≥4 分加入正样例'),
-              h('button', {
-                type: 'button',
-                style: reflowConfirm === 'negative' ? dangerStyle : buttonStyle,
-                disabled: busyAny,
-                onClick: () => {
-                  if (reflowConfirm === 'negative') void reflowByScore('negative');
-                  else setReflowConfirm('negative');
-                },
-              }, busy === 'reflow' ? '回流中…' : reflowConfirm === 'negative' ? '确认：把 ≤2 分加入负样例' : '把 ≤2 分加入负样例'),
-              reflowConfirm && h('button', { type: 'button', style: buttonStyle, onClick: () => { setReflowConfirm(null); setNotice('已取消回流。'); } }, '取消')),
-            note('加入后需要重建画像，评分本身不会自动改画像。'))),
 
         category === '自检与用量' && h('div', { style: column },
           section('插件自检',

@@ -1,8 +1,8 @@
 {
   "name": "dsh-tiktok-browser-local",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
-  "description": "跨 Agent 多平台广告素材采集工具（支持 DSH / MCP / CLI / Web 控制台，覆盖 TikTok 与广大大国际版 SocialPeta，只读浏览 + 画像打分 + 下载归档）",
+  "description": "跨 Agent 多平台广告素材采集工具（支持 DSH / MCP / CLI / 本地离线 Web 控制台，覆盖 tiktok 与广大大，只读浏览 + 前3秒钩子画像打分 + 并发下载归档）",
   "author": "ZIO-sys",
   "repository": {
     "type": "git",
@@ -115,6 +115,8 @@
         "collect/report.mjs",
         "platforms/registry.mjs",
         "platforms/socialpeta.mjs",
+        "vendor/react.production.min.js",
+        "vendor/react-dom.production.min.js",
         "locale/zh.json",
         "locale/en.json",
         "icon.svg",

@@ -14,12 +14,12 @@
    - **DeepSeek Harness (DSH)**：保留完整原生插件与可视化设置页体验。
    - **标准 MCP Server (`mcp-server.mjs`)**：零外部依赖，兼容 newline 与 `Content-Length` 双帧协议，可直接接入 Antigravity、Claude Code、Cursor、WorkBuddy、Windsurf、Cline 等任意支持 MCP 的 Agent（共暴露 18 个工具）。
    - **命令行工具 (`cli.mjs` / `ad-creative-collector`)**：支持诊断、开页、扩展关键词采集、单次搜索、导出 CSV、生成日报与拉起面板。
-   - **独立本地 Web 控制台 (`web-server.mjs`)**：脱离 DSH 时一键在 `http://127.0.0.1:9380` 启动完整可视化配置与采集面板。
+   - **独立本地 Web 控制台 (`web-server.mjs`)**：内置本地 React 18 运行时，零外网 CDN 请求、100% 离线毫秒级秒开（`http://127.0.0.1:9380`）。
 
-2. **多广告素材平台架构**
-   - **TikTok (`tiktok`)**：搜索列表提取、无水印原片直链下载、9:16 竖屏硬规则校验。
-   - **广大大国际版 (`socialpeta` / 别名 `guangdada`)**：拦截并改写 `/napi/v1/creative/list` 请求与响应，默认强制筛选 **近 `<= 30` 天内素材**、**视频时长 `< 60s`**、**`9:16` 竖屏格式**，并在 MP4 下载后通过纯 JS ISO-BMFF 二进制盒子探针（含 `tkhd` 旋转矩阵）复核真实像素宽高与时长，不达标自动剔除。
-   - **ADX 海外版 (`adx`)**：已在平台注册表中预留标准化适配器接口。
+2. **双平台素材采集与黄金前 3 秒钩子并发判定**
+   - **tiktok (`tiktok`)**：搜索列表提取、无水印原片直链下载、9:16 竖屏硬规则校验。
+   - **广大大 (`socialpeta` / 别名 `guangdada`)**：拦截并改写 `/napi/v1/creative/list` 请求与响应，默认强制筛选 **近 `<= 30` 天内素材**、**视频时长 `< 60s`**、**`9:16` 竖屏格式**，并在 MP4 下载后通过纯 JS ISO-BMFF 二进制盒子探针（含 `tkhd` 旋转矩阵）复核真实像素宽高与时长，不达标自动剔除。
+   - **黄金前 3 秒双钩子抽帧 + 并发流水线**：默认并行抽取 **`0.8s`（开场钩子）+ `~2.4s`（前 3 秒钩子推进）+ 中段核心玩法 + 尾段转化(CTA)** 4 帧并携带时间轴喂给视觉大模型，同时采用默认 3 路并发「下载 → 探针 → 并行抽帧 → 视觉打分」流水线大幅提速。
 
 3. **开箱即用、独立模型网关桥接与稳定性加固**
    - **内置免安装 `ffmpeg`（`@ffmpeg-installer/ffmpeg`）**：`npm install` / `npx` / DSH 安装时自动随包下好对应系统的预编译 `ffmpeg` 二进制，无需手动安装即可直接开启视觉大模型抽帧打分与画面哈希去重。
@@ -82,6 +82,13 @@ npx ad-creative-collector ui --open
 ---
 
 ## 更新日志
+
+### v0.3.2
+- **界面精简与平台收敛**：采集平台选项精简为 `tiktok` 与 `广大大`；移除设置面板中的「素材库」板块；彻底移除未使用的第三方预留平台代码与配置。
+- **黄金前 3 秒钩子抽帧 + 并发采集流水线**：
+  - 抽帧默认升级为 4 帧广告节奏采样（`0.8s` 开场钩子 + `~2.4s` 前 3 秒钩子推进 + `48%` 中段核心展示 + `82%` 尾段转化 CTA），使用异步多进程并行抽帧（`extractFramesAsync`）并在视觉模型提示词中注入精确帧时间轴。
+  - 采集管线（`collect/pipeline.mjs`）升级为默认 3 路并发下载/抽帧/视觉打分流水线（在目标数量模式下智能控流不超采）。
+- **独立 Web 控制台本地化秒开**：内置 `vendor/react.production.min.js` 与 `vendor/react-dom.production.min.js`，移除外网 `esm.sh` 依赖，支持 100% 离线毫秒级打开。
 
 ### v0.3.1
 - **内置免安装 `ffmpeg`**：新增 `@ffmpeg-installer/ffmpeg` 依赖并在 `collect/frames.mjs` 优先解析内置二进制（兼顾 `ffmpeg-static`、DSH profile 目录及 POSIX 可执行权限修复），纯净新电脑无需额外部署 `ffmpeg` 即可直接执行视觉模型抽帧打分与去重。

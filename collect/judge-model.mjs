@@ -70,11 +70,11 @@ export function resolveJudgeApi({ api = null, env = process.env, dshRoot } = {})
   return { ok: false, code: 'JUDGE_API_MISSING', message: '没有可用的模型凭据：请配置 judge.api，或设置 TIKTOK_JUDGE_API_KEY。' };
 }
 
-export function buildPrompt(profile, meta, { threshold } = {}) {
+export function buildPrompt(profile, meta, { threshold, frames = [] } = {}) {
   // 判定阈值由 judge.mjs 的配置传入（默认 60），提示词必须与实际判定阈值一致。
   const line = Number.isFinite(Number(threshold)) ? Math.round(Number(threshold)) : 60;
   const lines = [
-    '你是 TikTok 广告素材筛选助手。请判断这条视频与目标画像的匹配度，输出 0-100 的整数分。',
+    '你是广告视频素材筛选助手。请判断这条视频与目标画像的匹配度，输出 0-100 的整数分。',
     '',
     `画像名称：${profile.name}`,
     `必须符合：${(profile.mustHave || []).join('；') || '无'}`,
@@ -93,9 +93,19 @@ export function buildPrompt(profile, meta, { threshold } = {}) {
     `- 时长：${meta.duration || '未知'} 秒`,
     `- 话题：${(meta.challenges || []).join(' ') || '（无）'}`,
     `- 播放量：${meta.playCount ?? '未知'}`,
+  );
+  if (Array.isArray(frames) && frames.length > 0) {
+    lines.push('', '关键帧时间轴（按顺序对应下方图片）：');
+    frames.forEach((frame, idx) => {
+      const t = Number.isFinite(Number(frame?.time)) ? `${frame.time}s` : '未知时间';
+      const stage = frame?.stage ? `（${frame.stage}）` : '';
+      lines.push(`- 第 ${idx + 1} 帧：${t}${stage}`);
+    });
+  }
+  lines.push(
     '',
-    '下面给出若干关键帧（按时间顺序）。请结合画面与文案判断：',
-    '1) 是否命中一票否决项；2) 是否满足必须符合项；3) 前 3 秒是否有强钩子；4) 时长是否合适；5) 画面是否清晰体现玩法/产品。',
+    '下面给出上述关键帧（按时间顺序）。请重点核查前 3 秒内的钩子帧并结合中后段画面与文案判断：',
+    '1) 是否命中一票否决项；2) 是否满足必须符合项；3) 黄金前 3 秒钩子帧是否有强吸睛冲突/悬念/直接玩法交互；4) 时长是否合适；5) 中后段画面是否清晰体现核心玩法/产品与转化引导。',
     '',
     '',
     '严格只输出一个 JSON 对象，不要代码块、不要解释、不要在对象外再输出任何数组：',
@@ -215,8 +225,9 @@ export async function scoreWithModel({
     return { ok: false, code: 'NO_FRAMES', message: '没有关键帧，无法做视觉打分。' };
   }
 
-  const content = [{ type: 'text', text: buildPrompt(profile, meta || {}, { threshold }) }];
-  for (const frame of frames.slice(0, 5)) {
+  const selectedFrames = frames.slice(0, 8);
+  const content = [{ type: 'text', text: buildPrompt(profile, meta || {}, { threshold, frames: selectedFrames }) }];
+  for (const frame of selectedFrames) {
     content.push({ type: 'image_url', image_url: { url: `data:${frame.mime || 'image/jpeg'};base64,${frame.data}` } });
   }
 

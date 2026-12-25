@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { extractFrames } from './frames.mjs';
+import { DEFAULT_FRAME_COUNT, extractFramesAsync } from './frames.mjs';
 import { scoreWithModel } from './judge-model.mjs';
 import { ruleScore } from './judge-rule.mjs';
 
@@ -13,8 +13,8 @@ const COLD_START_THRESHOLD = 50;
 const DEFAULT_MODEL_WEIGHT = 0.6;
 // P1-6 规则预筛：规则分低于「阈值−20」或命中 mustNot 时直接 rejected，不抽帧、不调模型。
 const PREFILTER_MARGIN = 20;
-// 一次视觉判定的粗略估算（3 帧 + 提示词），只用于报告里的“节省 token”，不写入账本。
-const PREFILTER_TOKEN_ESTIMATE = 600;
+// 一次视觉判定的粗略估算（4 帧 + 提示词），只用于报告里的“节省 token”，不写入账本。
+const PREFILTER_TOKEN_ESTIMATE = 750;
 
 function libraryHasSamples(paths) {
   const indexPath = join(paths.libraryDir, 'sample-index.json');
@@ -114,7 +114,11 @@ export async function judgeCandidate({
   if (judgeConfig.useModel !== false) {
     let frames = [];
     if (videoPath && existsSync(videoPath)) {
-      const extracted = extractFrames(videoPath, { durationSec: candidate.duration, count: judgeConfig.frameCount ?? 3, signal });
+      const extracted = await extractFramesAsync(videoPath, {
+        durationSec: candidate.duration,
+        count: judgeConfig.frameCount ?? DEFAULT_FRAME_COUNT,
+        signal,
+      });
       if (extracted.ok) frames = extracted.frames;
       else reasons.push(`抽帧失败：${extracted.message}`);
     } else {

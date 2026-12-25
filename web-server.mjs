@@ -1,5 +1,5 @@
-// web-server.mjs — 独立本地可视化控制台（脱离 DSH 宿主也能在任意浏览器打开完整的「刷 TikTok」设置与采集面板）。
-// 直接复用 native-settings.mjs 的全部 REST 接口与 client.js 的完整 React 设置页，并提供离线无外网兜底面板。
+// web-server.mjs — 独立本地可视化控制台（脱离 DSH 宿主也能在任意浏览器打开完整的设置与采集面板）。
+// 内置本地 React 18 UMD 运行时（vendor/react*.production.min.js），零外网 CDN 请求、100% 离线毫秒级秒开。
 
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -12,6 +12,19 @@ import { RunService } from './services/run-service.mjs';
 import { createNativeSettingsRoute, SETTINGS_PREFIX } from './native-settings.mjs';
 
 const ROOT_DIR = dirname(fileURLToPath(import.meta.url));
+const REACT_UMD_PATH = join(ROOT_DIR, 'vendor', 'react.production.min.js');
+const REACT_DOM_UMD_PATH = join(ROOT_DIR, 'vendor', 'react-dom.production.min.js');
+
+let cachedVendorAssets = null;
+function getVendorAssets() {
+  if (!cachedVendorAssets) {
+    cachedVendorAssets = {
+      react: readFileSync(REACT_UMD_PATH, 'utf8'),
+      reactDom: readFileSync(REACT_DOM_UMD_PATH, 'utf8'),
+    };
+  }
+  return cachedVendorAssets;
+}
 
 function buildStandaloneHtml() {
   return `<!doctype html>
@@ -95,83 +108,45 @@ function buildStandaloneHtml() {
     <div class="shell-brand">
       <img src="/icon.svg" width="28" height="28" alt="logo" />
       <span>广告素材采集控制台</span>
-      <span class="shell-badge">跨 Agent 独立运行模式</span>
+      <span class="shell-badge">跨 Agent 本地离线秒开</span>
     </div>
   </div>
-  <div id="app">
-    <div class="fallback-box" id="loading-tip">正在加载可视化设置与采集面板…</div>
-  </div>
-  <script type="module">
-    let loadedModule = null;
+  <div id="app"></div>
+  <script>
+    window.__LOADED_PLUGIN_MODULE__ = null;
     window.__ModuleLoader__ = {
       load(entry) {
-        loadedModule = entry;
+        window.__LOADED_PLUGIN_MODULE__ = entry;
       }
     };
-
-    async function mountFullPanel() {
-      const [ReactMod, ReactDomClient] = await Promise.all([
-        import('https://esm.sh/react@18.3.1'),
-        import('https://esm.sh/react-dom@18.3.1/client'),
-      ]);
-      const React = ReactMod.default || ReactMod;
-      await new Promise((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = '/client.js';
-        script.onload = resolve;
-        script.onerror = reject;
-        document.head.appendChild(script);
-      });
-      if (!loadedModule || typeof loadedModule.factory !== 'function') {
-        throw new Error('client.js 未注册模块工厂');
-      }
-      const exported = loadedModule.factory((id) => {
-        if (id === 'react') return React;
-        throw new Error('未知依赖: ' + id);
-      });
-      const root = ReactDomClient.createRoot(document.getElementById('app'));
-      root.render(React.createElement(exported.SettingsPage));
-    }
-
-    async function mountOfflineFallback(reason) {
-      const app = document.getElementById('app');
-      let token = '';
-      async function api(path, body) {
-        const res = await fetch('${SETTINGS_PREFIX}' + path, {
-          method: body === undefined ? 'GET' : 'POST',
-          headers: {
-            'content-type': 'application/json',
-            ...(token ? { 'x-tiktok-settings-token': token } : {}),
-          },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  </script>
+  <script src="/vendor/react.production.min.js"></script>
+  <script src="/vendor/react-dom.production.min.js"></script>
+  <script src="/client.js"></script>
+  <script>
+    (function bootstrapLocalPanel() {
+      try {
+        var entry = window.__LOADED_PLUGIN_MODULE__;
+        if (!window.React || !window.ReactDOM || typeof window.ReactDOM.createRoot !== 'function') {
+          throw new Error('本地 React 18 运行时未就绪');
+        }
+        if (!entry || typeof entry.factory !== 'function') {
+          throw new Error('client.js 未注册模块工厂');
+        }
+        var exported = entry.factory(function (id) {
+          if (id === 'react') return window.React;
+          throw new Error('未知模块依赖: ' + id);
         });
-        const data = await res.json();
-        if (path === '/state' && data.token) token = data.token;
-        return data;
+        var root = window.ReactDOM.createRoot(document.getElementById('app'));
+        root.render(window.React.createElement(exported.SettingsPage));
+      } catch (err) {
+        var app = document.getElementById('app');
+        var box = document.createElement('div');
+        box.className = 'fallback-box';
+        box.textContent = '面板初始化失败：' + (err && err.message ? err.message : String(err));
+        app.appendChild(box);
       }
-      const state = await api('/state').catch((e) => ({ error: e.message }));
-      app.innerHTML = '';
-      const box = document.createElement('div');
-      box.className = 'fallback-box';
-      box.innerHTML = '<h3 style="margin-top:0">离线轻量控制台</h3>'
-        + '<p style="font-size:12px;opacity:0.75">React CDN 未就绪（' + String(reason || '') + '），已切换至本机零依赖控制台。</p>'
-        + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'
-        + '<button id="btn-open">打开专用 Edge 浏览器</button>'
-        + '<button id="btn-resume">解除验证码挂起</button>'
-        + '<button id="btn-diag">运行自检</button>'
-        + '<button id="btn-refresh">刷新状态</button>'
-        + '</div>'
-        + '<pre id="state-out" style="overflow:auto;max-height:520px;font-size:12px"></pre>';
-      app.appendChild(box);
-      const out = document.getElementById('state-out');
-      out.textContent = JSON.stringify(state, null, 2);
-      document.getElementById('btn-open').onclick = async () => { out.textContent = JSON.stringify(await api('/halt/open', {}), null, 2); };
-      document.getElementById('btn-resume').onclick = async () => { out.textContent = JSON.stringify(await api('/halt/resume', {}), null, 2); };
-      document.getElementById('btn-diag').onclick = async () => { out.textContent = JSON.stringify(await api('/diagnostics', {}), null, 2); };
-      document.getElementById('btn-refresh').onclick = async () => { out.textContent = JSON.stringify(await api('/state'), null, 2); };
-    }
-
-    mountFullPanel().catch((err) => mountOfflineFallback(err?.message || err));
+    })();
   </script>
 </body>
 </html>`;
@@ -215,6 +190,7 @@ export async function startStandaloneWebServer({
   });
 
   const html = buildStandaloneHtml();
+  const vendor = getVendorAssets();
   const server = http.createServer(async (req, res) => {
     try {
       const pathname = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`).pathname;
@@ -225,6 +201,16 @@ export async function startStandaloneWebServer({
       if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
         res.end(html);
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/vendor/react.production.min.js') {
+        res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'public, max-age=86400' });
+        res.end(vendor.react);
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/vendor/react-dom.production.min.js') {
+        res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'public, max-age=86400' });
+        res.end(vendor.reactDom);
         return;
       }
       if (req.method === 'GET' && pathname === '/client.js') {
