@@ -24,6 +24,15 @@ import { createMcpServer, getMcpToolDefinitions } from '../mcp-server.mjs';
 import { parseCliArgs } from '../cli.mjs';
 import { startStandaloneWebServer } from '../web-server.mjs';
 import { BrowserController } from '../core.mjs';
+import { findFfmpeg, resolveBundledFfmpeg } from '../collect/frames.mjs';
+import {
+  normalizePathForCompare,
+  parseProfileProcessCommandLine,
+  probeEdgeInstallation,
+} from '../browser-host.mjs';
+import { resolveNodeExecutable } from '../runtime-paths.mjs';
+import { parseMacScutilProxy } from '../services/system-proxy.mjs';
+import { describeEdge, describeFfmpeg } from '../diagnostics.mjs';
 
 function makeBox(type, payload) {
   const buf = Buffer.alloc(8 + payload.length);
@@ -468,4 +477,105 @@ test('web-server & cli: 独立本地 Web 控制台提供 HTML、client.js 与 /a
     await panel?.close();
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('v0.3.1 开箱即用: 内置 @ffmpeg-installer/ffmpeg 解析、Node 20+ 兼容与 Edge->Chrome 跨平台自动回退', () => {
+  // 1) Node 版本放宽到 >= 20.0.0
+  assert.equal(resolveNodeExecutable({ executable: '/usr/local/bin/node', versions: { node: '20.0.0' }, env: {} }).ok, true);
+  assert.equal(resolveNodeExecutable({ executable: '/usr/local/bin/node', versions: { node: '22.13.0' }, env: {} }).ok, true);
+  assert.equal(resolveNodeExecutable({ executable: '/usr/local/bin/node', versions: { node: '18.19.1' }, env: {} }).code, 'NODE_VERSION_UNSUPPORTED');
+
+  // 2) 内置预编译 ffmpeg 解析（支持 @ffmpeg-installer/ffmpeg 与 ffmpeg-static 回退，以及真实内置包校验）
+  const fakeInstallerPath = '/opt/pkg/node_modules/@ffmpeg-installer/darwin-arm64/ffmpeg';
+  const resolvedInstaller = resolveBundledFfmpeg({
+    env: {},
+    exists: (p) => p === fakeInstallerPath,
+    requireFromRoot: (_root, name) => (name === '@ffmpeg-installer/ffmpeg' ? { path: fakeInstallerPath } : null),
+  });
+  assert.equal(resolvedInstaller, fakeInstallerPath);
+
+  const fakeStaticPath = 'C:\\pkg\\node_modules\\ffmpeg-static\\ffmpeg.exe';
+  const resolvedStatic = resolveBundledFfmpeg({
+    env: {},
+    exists: (p) => p === fakeStaticPath,
+    requireFromRoot: (_root, name) => {
+      if (name === '@ffmpeg-installer/ffmpeg') throw new Error('MODULE_NOT_FOUND');
+      if (name === 'ffmpeg-static') return fakeStaticPath;
+      return null;
+    },
+  });
+  assert.equal(resolvedStatic, fakeStaticPath);
+
+  const realFfmpeg = findFfmpeg({ env: { PATH: '' } });
+  assert.ok(realFfmpeg && existsSync(realFfmpeg), `应从内置依赖或本机环境找到真实 ffmpeg，实际得到：${realFfmpeg}`);
+  assert.equal(describeFfmpeg({ PATH: '' }).ok, true);
+
+  // 3) Windows 与 macOS 的 Edge -> Google Chrome 自动回退
+  const winChromeFallback = probeEdgeInstallation({
+    platform: 'win32',
+    env: { ProgramFiles: 'C:\\Program Files' },
+    exists: (p) => p === 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  });
+  assert.equal(winChromeFallback.ok, true);
+  assert.equal(winChromeFallback.kind, 'chrome');
+  assert.equal(winChromeFallback.fallback, true);
+  assert.match(describeEdge(() => winChromeFallback).detail, /已自动回退至 Google Chrome/);
+
+  const macChromeFallback = probeEdgeInstallation({
+    platform: 'darwin',
+    home: '/Users/alice',
+    env: {},
+    exists: (p) => p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  });
+  assert.equal(macChromeFallback.ok, true);
+  assert.equal(macChromeFallback.kind, 'chrome');
+  assert.equal(macChromeFallback.fallback, true);
+
+  const macEdgePreferred = probeEdgeInstallation({
+    platform: 'darwin',
+    home: '/Users/alice',
+    env: {},
+    exists: (p) =>
+      p === '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+      || p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  });
+  assert.equal(macEdgePreferred.ok, true);
+  assert.equal(macEdgePreferred.kind, 'edge');
+  assert.equal(macEdgePreferred.fallback, false);
+
+  const customOverride = probeEdgeInstallation({
+    platform: 'linux',
+    env: { TIKTOK_BROWSER_EXECUTABLE: '/custom/brave-browser' },
+    exists: (p) => p === '/custom/brave-browser',
+  });
+  assert.equal(customOverride.ok, true);
+  assert.equal(customOverride.kind, 'custom');
+  assert.equal(customOverride.path, '/custom/brave-browser');
+
+  // 4) 跨平台进程命令行解析（兼容含空格的 macOS 路径与 Chrome 进程）
+  const macTarget = normalizePathForCompare('/Users/Alice Smith/.dsh/tiktok-browser/cli-profile/', 'darwin');
+  const macCmd = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/Alice Smith/.dsh/tiktok-browser/cli-profile --remote-debugging-port=9333 --proxy-server=http://127.0.0.1:7890 about:blank';
+  const parsedMac = parseProfileProcessCommandLine(macCmd, macTarget, 'darwin');
+  assert.ok(parsedMac);
+  assert.equal(parsedMac.port, 9333);
+  assert.equal(parsedMac.proxyServer, 'http://127.0.0.1:7890');
+  assert.equal(
+    parseProfileProcessCommandLine(`${macCmd} --type=renderer`, macTarget, 'darwin'),
+    null,
+  );
+
+  // 5) macOS scutil --proxy 解析
+  const scutilParsed = parseMacScutilProxy([
+    '<dictionary> {',
+    '  HTTPEnable : 1',
+    '  HTTPPort : 7890',
+    '  HTTPProxy : 127.0.0.1',
+    '  HTTPSEnable : 1',
+    '  HTTPSPort : 7890',
+    '  HTTPSProxy : 127.0.0.1',
+    '}',
+  ].join('\n'));
+  assert.equal(scutilParsed.supported, true);
+  assert.equal(scutilParsed.enabled, true);
+  assert.equal(scutilParsed.server, '127.0.0.1:7890');
 });

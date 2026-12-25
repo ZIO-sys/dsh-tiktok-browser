@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 export const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_NAME = 'dsh-tiktok-browser-local';
-export const PLUGIN_VERSION = '0.3.0';
+export const PLUGIN_VERSION = '0.3.1';
 export const LOCATION_VERSION = 1;
 
 function readLocation(baseDir) {
@@ -77,7 +77,7 @@ export function ensureRuntimePaths(paths) {
   return paths;
 }
 
-const NODE_MIN = { major: 22, minor: 13 };
+const NODE_MIN = { major: 20, minor: 0 };
 
 function parseNodeVersion(text) {
   const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(text || '').trim());
@@ -109,7 +109,7 @@ export function resolveNodeExecutable({
       executable: executable || '',
       version: versions?.node || null,
       code: 'NODE_ELECTRON_RUNTIME',
-      message: '当前运行在 Electron 自带 Node 中，请安装独立 Node >=22.13 并设置 TIKTOK_NODE_EXECUTABLE。',
+      message: '当前运行在 Electron 自带 Node 中，请安装独立 Node >=20.0 并设置 TIKTOK_NODE_EXECUTABLE。',
     };
   }
   if (!executable) {
@@ -118,7 +118,7 @@ export function resolveNodeExecutable({
       executable: '',
       version: null,
       code: 'NODE_NOT_FOUND',
-      message: '找不到 Node 可执行文件，请安装 Node >=22.13。',
+      message: '找不到 Node 可执行文件，请安装 Node >=20.0。',
     };
   }
   const version = parseNodeVersion(versions?.node);

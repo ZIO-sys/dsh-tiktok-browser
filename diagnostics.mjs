@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import process from 'node:process';
 
 import { probeEdgeInstallation, readBrowserState, BROWSER_ERROR_CODES } from './browser-host.mjs';
+import { findFfmpeg } from './collect/frames.mjs';
 import { probePlaywrightRuntime } from './playwright-runtime.mjs';
 import { findPageByRole } from './browser-pages.mjs';
 import { readPageSignals } from './browser-launcher.mjs';
@@ -13,7 +14,7 @@ import { checkProxy, resolveProxyConfig, PROXY_ERROR_CODES } from './proxy-check
 import { discoverAixExtension } from './services/aix-adapter.mjs';
 import { detectSystemProxy, probeDirectTiktokHttps, probeLocalProxyFallback, resolveProxyMode } from './services/system-proxy.mjs';
 
-const MIN_NODE = [22, 13];
+const MIN_NODE = [20, 0];
 const NODE_EXEC_ENV = 'TIKTOK_NODE_EXECUTABLE';
 
 /**
@@ -130,20 +131,40 @@ export function describeEdge(probe = probeEdgeInstallation) {
     // 依赖缺失（例如 playwright-core 未装）不应让设置页自检整体失败
     return {
       id: 'edge',
-      label: 'Microsoft Edge 安装',
+      label: '浏览器安装（Edge / Chrome）',
       ok: false,
       code: 'EDGE_PROBE_FAILED',
-      detail: String(error?.message || error).split('\n')[0] || 'Edge 探测失败',
-      fix: '请确认系统已安装 Microsoft Edge，并在插件设置里重新运行自检。',
+      detail: String(error?.message || error).split('\n')[0] || '浏览器探测失败',
+      fix: '请确认系统已安装 Microsoft Edge 或 Google Chrome，并在插件设置里重新运行自检。',
     };
   }
+  const browserLabel = result.label || (result.kind === 'chrome' ? 'Google Chrome' : 'Microsoft Edge');
+  const fallbackTag = result.fallback ? `（未检测到 Edge，已自动回退至 ${browserLabel}）` : '';
   return {
     id: 'edge',
-    label: 'Microsoft Edge 安装',
+    label: '浏览器安装（Edge / Chrome）',
     ok: result.ok,
     code: result.ok ? null : BROWSER_ERROR_CODES.MISSING,
-    detail: result.ok ? result.path : '未找到 msedge.exe',
-    fix: result.ok ? null : '请安装 Microsoft Edge（本插件用系统 Edge 打开专用窗口）。',
+    detail: result.ok ? `${result.path}${fallbackTag}` : '未找到 Microsoft Edge 或 Google Chrome',
+    fix: result.ok ? null : '请安装 Microsoft Edge 或 Google Chrome（也可设置环境变量 TIKTOK_BROWSER_EXECUTABLE 指定路径）。',
+  };
+}
+
+export function describeFfmpeg(env = process.env, finder = findFfmpeg) {
+  let bin = null;
+  try {
+    bin = finder({ env });
+  } catch {
+    bin = null;
+  }
+  const bundled = bin && /ffmpeg-installer|ffmpeg-static/i.test(bin);
+  return {
+    id: 'ffmpeg',
+    label: '视频抽帧组件 ffmpeg',
+    ok: Boolean(bin),
+    code: bin ? null : 'FFMPEG_MISSING',
+    detail: bin ? `${bin}${bundled ? '（插件内置）' : ''}` : '未找到 ffmpeg',
+    fix: bin ? null : '执行 npm install 安装内置 @ffmpeg-installer/ffmpeg 依赖，或设置 TIKTOK_FFMPEG。',
   };
 }
 
@@ -311,6 +332,7 @@ export async function runDiagnostics({
     describeNode(env),
     describePlaywright(),
     describeEdge(probe),
+    describeFfmpeg(env),
     proxyConfigCheck,
     describeBrowserState(state),
   ];

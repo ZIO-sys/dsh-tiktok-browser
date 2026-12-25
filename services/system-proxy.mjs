@@ -1,6 +1,6 @@
-// system-proxy.mjs — 读取 Windows 系统代理设置（HKCU Internet Settings）。
-// 只做只读探测：不修改注册表、不写配置、不启动浏览器。
-// 结果带 30 秒缓存；非 Windows 平台返回 supported:false。
+// system-proxy.mjs — 读取本机系统代理设置（Windows HKCU Internet Settings / macOS scutil --proxy / Linux 环境变量）。
+// 只做只读探测：不修改注册表或系统设置、不写配置、不启动浏览器。
+// 结果带 30 秒缓存。
 
 import { execFile } from 'node:child_process';
 
@@ -85,16 +85,95 @@ function parseDword(value) {
 }
 
 /**
- * 探测 Windows 系统代理。
- * 返回 { supported, enabled, server, pacUrl, source }；
+ * 解析 macOS `scutil --proxy` 输出。
+ */
+export function parseMacScutilProxy(stdout) {
+  const kv = new Map();
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const match = /^\s*([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$/.exec(rawLine);
+    if (match) kv.set(match[1], match[2]);
+  }
+  const pacEnabled = kv.get('ProxyAutoConfigEnable') === '1';
+  const pacUrl = pacEnabled && kv.get('ProxyAutoConfigURLString')
+    ? String(kv.get('ProxyAutoConfigURLString')).trim()
+    : null;
+
+  const httpsHost = kv.get('HTTPSProxy') || '';
+  const httpsPort = kv.get('HTTPSPort') || '';
+  const httpHost = kv.get('HTTPProxy') || '';
+  const httpPort = kv.get('HTTPPort') || '';
+  const socksHost = kv.get('SOCKSProxy') || '';
+  const socksPort = kv.get('SOCKSPort') || '';
+
+  const httpsAddr = httpsHost && httpsPort ? `${httpsHost}:${httpsPort}` : null;
+  const httpAddr = httpHost && httpPort ? `${httpHost}:${httpPort}` : null;
+  const socksAddr = socksHost && socksPort ? `socks://${socksHost}:${socksPort}` : null;
+
+  const httpsEnabled = kv.get('HTTPSEnable') === '1' && Boolean(httpsAddr);
+  const httpEnabled = kv.get('HTTPEnable') === '1' && Boolean(httpAddr);
+  const socksEnabled = kv.get('SOCKSEnable') === '1' && Boolean(socksAddr);
+
+  const configuredServer = httpsAddr || httpAddr || socksAddr || null;
+  const server = httpsEnabled ? httpsAddr : httpEnabled ? httpAddr : socksEnabled ? socksAddr : null;
+  const enabled = Boolean(server);
+  return {
+    supported: true,
+    enabled,
+    server,
+    configuredServer,
+    pacUrl,
+    source: 'macos:scutil',
+  };
+}
+
+function queryMacScutilProxy() {
+  return new Promise((resolve) => {
+    execFile('scutil', ['--proxy'], { timeout: 5_000 }, (error, stdout) => {
+      if (error) {
+        resolve({
+          supported: true,
+          enabled: false,
+          server: null,
+          configuredServer: null,
+          pacUrl: null,
+          source: 'macos:scutil-unavailable',
+        });
+        return;
+      }
+      resolve(parseMacScutilProxy(stdout));
+    });
+  });
+}
+
+/**
+ * 探测系统代理（支持 Windows 注册表、macOS scutil 与 Linux 代理环境变量）。
+ * 返回 { supported, enabled, server, configuredServer, pacUrl, source }；
  * `enabled=true` 且 `server` 非空才可直接使用；仅 PAC 时 server 为空、pacUrl 有值。
  */
-export async function detectSystemProxy({ force = false } = {}) {
-  if (process.platform !== 'win32') {
-    return { supported: false, enabled: false, server: null, pacUrl: null, source: null };
-  }
+export async function detectSystemProxy({ force = false, env = process.env } = {}) {
   if (!force && cache.value && Date.now() - cache.at < CACHE_TTL_MS) {
     return cache.value;
+  }
+  if (process.platform === 'darwin') {
+    const value = await queryMacScutilProxy();
+    cache = { at: Date.now(), value };
+    return value;
+  }
+  if (process.platform !== 'win32') {
+    const rawEnvProxy = String(
+      env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy || env?.ALL_PROXY || env?.all_proxy || '',
+    ).trim();
+    const server = rawEnvProxy ? parseProxyServer(rawEnvProxy) : null;
+    const value = {
+      supported: true,
+      enabled: Boolean(server),
+      server,
+      configuredServer: server,
+      pacUrl: null,
+      source: 'env:HTTP_PROXY',
+    };
+    cache = { at: Date.now(), value };
+    return value;
   }
   const [enableRaw, serverRaw, pacRaw] = await Promise.all([
     queryRegistryValue('ProxyEnable'),

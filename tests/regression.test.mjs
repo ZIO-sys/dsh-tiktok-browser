@@ -304,9 +304,9 @@ test('store.clearHalt 彻底移除 halt.json 且挂起恢复路由已加入设�
   assert.equal(openOutcome.body.url, '/api/tiktok-browser/halt/open');
 });
 
-test('发布包包含系统代理模块且版本为 v0.3.0', async () => {
+test('发布包包含系统代理模块且版本为 v0.3.1', async () => {
   const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(packageJson.version, '0.3.0');
+  assert.equal(packageJson.version, '0.3.1');
   assert.equal(packageJson.dsh.bundle.files.includes('services/system-proxy.mjs'), true);
   for (const file of packageJson.dsh.bundle.files) {
     assert.equal(existsSync(new URL(`../${file}`, import.meta.url)), true, `发布包缺少文件：${file}`);

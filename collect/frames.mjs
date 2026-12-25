@@ -1,10 +1,16 @@
 // frames.mjs — 从本地 mp4 抽若干关键帧并转 base64，供视觉模型打分。
-// ffmpeg 不在 PATH 时，回退到本机 imageio_ffmpeg 自带的二进制。
+// 优先使用随包内置的 @ffmpeg-installer/ffmpeg（或 ffmpeg-static）预编译二进制，开箱即用免装 ffmpeg；
+// 若运行在特殊平台未命中内置二进制，再自动回退到 Python imageio_ffmpeg、WorkBuddy 或系统 PATH。
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_DIR = join(MODULE_DIR, '..');
 
 function listDir(dir) {
   try {
@@ -14,40 +20,136 @@ function listDir(dir) {
   }
 }
 
-/** 在常见位置找 ffmpeg 可执行文件，找不到返回 null。 */
+function ensureExecutablePermission(filePath) {
+  if (!filePath || process.platform === 'win32') return filePath;
+  try {
+    chmodSync(filePath, 0o755);
+  } catch {
+    // 只读文件系统或无权限时忽略，交给实际执行检验
+  }
+  return filePath;
+}
+
+function candidatePackageRoots(env = process.env) {
+  const roots = [];
+  const push = (dir) => {
+    if (!dir) return;
+    const normalized = String(dir).replace(/[\\/]+$/, '');
+    if (normalized && !roots.includes(normalized)) roots.push(normalized);
+  };
+
+  push(PLUGIN_DIR);
+  push(MODULE_DIR);
+  push(env?.DSH_PROFILE_DIR ? join(env.DSH_PROFILE_DIR, 'node_modules') : null);
+  push(process.cwd());
+  push(join(process.cwd(), 'node_modules'));
+
+  const dshHome = env?.DSH_HOME || join(homedir(), '.dsh');
+  const profilesDir = join(dshHome, 'profiles');
+  const names = [];
+  if (env?.DSH_PROFILE) names.push(env.DSH_PROFILE);
+  for (const name of ['desktop', 'cli', 'default']) {
+    if (!names.includes(name)) names.push(name);
+  }
+  for (const name of names) push(join(profilesDir, name, 'node_modules'));
+  return roots;
+}
+
+function defaultRequireFromRoot(root, pkgName) {
+  const req = createRequire(join(root, '__noop__.cjs'));
+  return req(pkgName);
+}
+
+/**
+ * 解析随 npm 包安装的预编译 ffmpeg 二进制（优先 @ffmpeg-installer/ffmpeg，其次 ffmpeg-static）。
+ */
+export function resolveBundledFfmpeg({
+  env = process.env,
+  exists = existsSync,
+  requireFromRoot = defaultRequireFromRoot,
+} = {}) {
+  const roots = candidatePackageRoots(env);
+  for (const pkgName of ['@ffmpeg-installer/ffmpeg', 'ffmpeg-static']) {
+    for (const root of roots) {
+      try {
+        const mod = requireFromRoot(root, pkgName);
+        const candidate = typeof mod === 'string'
+          ? mod
+          : typeof mod?.path === 'string'
+            ? mod.path
+            : typeof mod?.default === 'string'
+              ? mod.default
+              : typeof mod?.default?.path === 'string'
+                ? mod.default.path
+                : '';
+        if (candidate && exists(candidate)) {
+          return ensureExecutablePermission(candidate);
+        }
+      } catch {
+        // 当前根目录未安装该包，继续尝试下一个候选根目录
+      }
+    }
+  }
+  return null;
+}
+
+/** 在内置依赖与常见系统位置找 ffmpeg 可执行文件，找不到返回 null。 */
 export function findFfmpeg({ env = process.env } = {}) {
-  const explicit = (env.TIKTOK_FFMPEG || '').trim();
-  if (explicit && existsSync(explicit)) return explicit;
+  const explicit = String(env?.TIKTOK_FFMPEG || '').trim();
+  if (explicit && existsSync(explicit)) return ensureExecutablePermission(explicit);
 
-  const appData = env.APPDATA || join(homedir(), 'AppData', 'Roaming');
-  const pythonRoot = join(appData, 'Python');
-  const versions = listDir(pythonRoot)
-    .filter((entry) => entry.isDirectory() && /^Python3/i.test(entry.name))
-    .map((entry) => join(pythonRoot, entry.name))
-    .sort()
-    .reverse();
+  // 1) 优先使用随插件 npm 安装的预编译二进制（跨平台开箱即用）
+  const bundled = resolveBundledFfmpeg({ env });
+  if (bundled) return bundled;
 
-  for (const base of versions) {
-    const binDir = join(base, 'site-packages', 'imageio_ffmpeg', 'binaries');
-    const found = listDir(binDir)
-      .filter((entry) => entry.isFile() && /^ffmpeg.*\.exe$/i.test(entry.name))
-      .map((entry) => join(binDir, entry.name))
+  // 2) Windows / macOS / Linux Python imageio_ffmpeg 缓存目录回退
+  const home = homedir();
+  const appData = env?.APPDATA || join(home, 'AppData', 'Roaming');
+  const pythonRoots = [
+    join(appData, 'Python'),
+    join(home, 'Library', 'Python'),
+    join(home, '.local', 'lib'),
+  ];
+  for (const pythonRoot of pythonRoots) {
+    const versions = listDir(pythonRoot)
+      .filter((entry) => entry.isDirectory() && /^(?:Python)?3/i.test(entry.name))
+      .map((entry) => join(pythonRoot, entry.name))
       .sort()
       .reverse();
-    if (found.length) return found[0];
+    for (const base of versions) {
+      const binDirs = [
+        join(base, 'site-packages', 'imageio_ffmpeg', 'binaries'),
+        join(base, 'lib', 'python', 'site-packages', 'imageio_ffmpeg', 'binaries'),
+      ];
+      for (const binDir of binDirs) {
+        const found = listDir(binDir)
+          .filter((entry) => entry.isFile() && /^ffmpeg/i.test(entry.name))
+          .map((entry) => join(binDir, entry.name))
+          .sort()
+          .reverse();
+        if (found.length) return ensureExecutablePermission(found[0]);
+      }
+    }
   }
 
-  // 兼容 WorkBuddy 内置 Python 环境及 PATH 中的 ffmpeg
-  const wbBinDir = join(homedir(), '.workbuddy', 'binaries', 'python', 'envs', 'default', 'Lib', 'site-packages', 'imageio_ffmpeg', 'binaries');
+  // 3) WorkBuddy 内置 Python 环境回退
+  const wbBinDir = join(home, '.workbuddy', 'binaries', 'python', 'envs', 'default', 'Lib', 'site-packages', 'imageio_ffmpeg', 'binaries');
   const wbFound = listDir(wbBinDir)
-    .filter((entry) => entry.isFile() && /^ffmpeg.*\.exe$/i.test(entry.name))
+    .filter((entry) => entry.isFile() && /^ffmpeg/i.test(entry.name))
     .map((entry) => join(wbBinDir, entry.name))
     .sort()
     .reverse();
-  if (wbFound.length) return wbFound[0];
+  if (wbFound.length) return ensureExecutablePermission(wbFound[0]);
 
-  const pathDirs = String(env.PATH || '').split(process.platform === 'win32' ? ';' : ':').filter(Boolean);
+  // 4) 系统 PATH 与 macOS Homebrew / Linux 标准目录（兼容 GUI 宿主未继承完整 PATH 的场景）
+  const pathSep = process.platform === 'win32' ? ';' : ':';
   const exeName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const pathDirs = String(env?.PATH || '').split(pathSep).filter(Boolean);
+  if (process.platform !== 'win32') {
+    for (const extra of ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']) {
+      if (!pathDirs.includes(extra)) pathDirs.push(extra);
+    }
+  }
   for (const dir of pathDirs) {
     const candidate = join(dir.trim(), exeName);
     if (existsSync(candidate)) return candidate;
@@ -78,7 +180,7 @@ export function extractFrames(videoPath, { durationSec, count = 3, width = 480, 
   }
   const bin = ffmpeg || findFfmpeg();
   if (!bin) {
-    return { ok: false, frames: [], code: 'FFMPEG_MISSING', message: '未找到 ffmpeg，可设置 TIKTOK_FFMPEG 指向可执行文件。' };
+    return { ok: false, frames: [], code: 'FFMPEG_MISSING', message: '未找到 ffmpeg，请重新执行 npm install 或设置 TIKTOK_FFMPEG 指向可执行文件。' };
   }
   const workDir = tmpDir || join(tmpdir(), `tiktok-frames-${process.pid}-${Date.now()}`);
   mkdirSync(workDir, { recursive: true });

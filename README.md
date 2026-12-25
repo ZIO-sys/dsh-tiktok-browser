@@ -1,6 +1,6 @@
 # dsh-tiktok-browser-local
 
-跨 Agent 多平台广告视频素材采集工具：驱动独立隔离的 Microsoft Edge 浏览器只读检索、硬规则筛选、多模态视觉画像打分与无水印自动归档。
+跨 Agent 多平台广告视频素材采集工具：驱动独立隔离的 Chromium 内核浏览器（优先 Microsoft Edge，自动回退 Google Chrome，兼容 Windows / macOS / Linux）只读检索、硬规则筛选、多模态视觉画像打分与无水印自动归档。
 
 - **GitHub**：[github.com/ZIO-sys/dsh-tiktok-browser](https://github.com/ZIO-sys/dsh-tiktok-browser)
 - **npm**：`dsh-tiktok-browser-local`
@@ -21,9 +21,11 @@
    - **广大大国际版 (`socialpeta` / 别名 `guangdada`)**：拦截并改写 `/napi/v1/creative/list` 请求与响应，默认强制筛选 **近 `<= 30` 天内素材**、**视频时长 `< 60s`**、**`9:16` 竖屏格式**，并在 MP4 下载后通过纯 JS ISO-BMFF 二进制盒子探针（含 `tkhd` 旋转矩阵）复核真实像素宽高与时长，不达标自动剔除。
    - **ADX 海外版 (`adx`)**：已在平台注册表中预留标准化适配器接口。
 
-3. **独立模型网关桥接与稳定性加固**
+3. **开箱即用、独立模型网关桥接与稳定性加固**
+   - **内置免安装 `ffmpeg`（`@ffmpeg-installer/ffmpeg`）**：`npm install` / `npx` / DSH 安装时自动随包下好对应系统的预编译 `ffmpeg` 二进制，无需手动安装即可直接开启视觉大模型抽帧打分与画面哈希去重。
+   - **跨平台浏览器自动回退与 Node 20+ 兼容**：兼容 **Node.js `>= 20.0.0`**；支持 Windows、macOS、Linux，未安装 Edge 时自动回退至本机 Google Chrome / Chromium（或通过 `TIKTOK_BROWSER_EXECUTABLE` 指定）。
    - 脱离 DSH 宿主时自动解析 `~/.dsh/profiles/desktop/cordis.patch.yml` 与 `~/.dsh/.credentials.yaml` 桥接 OpenAI 兼容模型，同时支持 `config.json` 与环境变量覆盖。
-   - 支持系统固定代理、PAC、TUN 透明代理直连探测及本机 Clash/Mihomo 常见端口回退，不缓存瞬时探测失败。
+   - 支持系统固定代理（Windows 注册表 / macOS `scutil` / Linux 环境变量）、PAC、TUN 透明代理直连探测及本机 Clash/Mihomo 常见端口回退，不缓存瞬时探测失败。
    - 精准区分真实人机验证/登录挑战与普通作品文案，支持按平台独立挂起（`CAPTCHA_REQUIRED` / `LOGIN_REQUIRED`）并在人工完成后自动恢复。
 
 ---
@@ -72,13 +74,20 @@ npx ad-creative-collector ui --open
 ```
 
 ### 4. 可选环境变量
-- `TIKTOK_BROWSER_HOME`：自定义运行态目录（默认 `~/.dsh/tiktok-browser`，存放 `config.json`、专用 Edge Profile、素材库与状态文件）。
+- `TIKTOK_BROWSER_HOME`：自定义运行态目录（默认 `~/.dsh/tiktok-browser`，存放 `config.json`、专用浏览器 Profile、素材库与状态文件）。
+- `TIKTOK_BROWSER_EXECUTABLE`：手动指定浏览器可执行文件路径（默认自动探测 Edge，未安装时自动回退 Google Chrome / Chromium）。
 - `TIKTOK_PROXY_SERVER`：手动指定 HTTP 代理地址（如 `http://127.0.0.1:7897`）。
 - `TIKTOK_MODEL_BASE_URL` / `TIKTOK_MODEL_API_KEY` / `TIKTOK_TEXT_MODEL` / `TIKTOK_VISION_MODEL`：脱离 DSH 运行时的独立 OpenAI 兼容模型覆盖项。
 
 ---
 
 ## 更新日志
+
+### v0.3.1
+- **内置免安装 `ffmpeg`**：新增 `@ffmpeg-installer/ffmpeg` 依赖并在 `collect/frames.mjs` 优先解析内置二进制（兼顾 `ffmpeg-static`、DSH profile 目录及 POSIX 可执行权限修复），纯净新电脑无需额外部署 `ffmpeg` 即可直接执行视觉模型抽帧打分与去重。
+- **跨平台浏览器自动回退与 Node 20+ 兼容**：
+  - Node.js 最低版本要求放宽至 `>= 20.0.0`（兼容 Node 20 / 22 / 24）。
+  - 浏览器探测与进程管理扩展支持 **Windows / macOS / Linux**，在未安装 Microsoft Edge 的设备上自动回退使用系统已安装的 **Google Chrome / Chromium**（支持 `TIKTOK_BROWSER_EXECUTABLE` 覆盖）；同步新增 macOS `scutil --proxy` 与 Linux 环境变量系统代理探测。
 
 ### v0.3.0
 - **跨 Agent 支持**：新增零依赖 MCP Stdio 服务器（`mcp-server.mjs`）、全功能 CLI（`cli.mjs`）、独立本地 Web 控制台（`web-server.mjs`）以及独立 DSH 模型配置桥接器（`services/standalone-dsh-models.mjs`）。

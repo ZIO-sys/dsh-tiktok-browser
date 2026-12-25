@@ -5,9 +5,12 @@
 // node_modules；必须显式到 profile 目录去 require。
 
 import { createRequire } from 'node:module';
-import { appendFileSync, existsSync } from 'node:fs';
+import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const MODULE_DIR = import.meta.dirname || dirname(fileURLToPath(import.meta.url));
 
 function candidateRoots() {
   const roots = [];
@@ -39,7 +42,7 @@ function requireFrom(root, id) {
 function debugLog(message) {
   try {
     const line = `${new Date().toISOString()} ${message}\n`;
-    const target = join(import.meta.dirname || process.cwd(), '..', '.tmp', 'pw-resolve.log');
+    const target = join(MODULE_DIR || process.cwd(), '..', '.tmp', 'pw-resolve.log');
     appendFileSync(target, line);
   } catch {
     // 诊断日志失败不影响主流程
@@ -49,7 +52,7 @@ function debugLog(message) {
 function loadPlaywright() {
   const attempts = [];
   debugLog(
-    `cwd=${process.cwd()} dirname=${import.meta.dirname} homedir=${homedir()} DSH_HOME=${process.env.DSH_HOME || ''} DSH_PROFILE_DIR=${process.env.DSH_PROFILE_DIR || ''} roots=${JSON.stringify(candidateRoots())}`,
+    `cwd=${process.cwd()} dirname=${MODULE_DIR} homedir=${homedir()} DSH_HOME=${process.env.DSH_HOME || ''} DSH_PROFILE_DIR=${process.env.DSH_PROFILE_DIR || ''} roots=${JSON.stringify(candidateRoots())}`,
   );
   const tryRequire = (root, id) => {
     try {
@@ -61,7 +64,7 @@ function loadPlaywright() {
   };
 
   // 1) 正常解析（插件若被真实复制进 profile 时走这里）
-  const direct = tryRequire(import.meta.dirname, 'playwright-core');
+  const direct = tryRequire(MODULE_DIR, 'playwright-core');
   if (direct) return direct;
 
   // 2) 逐个候选根目录
